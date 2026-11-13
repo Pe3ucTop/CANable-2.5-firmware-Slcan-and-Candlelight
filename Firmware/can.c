@@ -336,6 +336,18 @@ void can_send_packet(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t*
 #define CAN_BRIDGE_ACTIVE(i)  false
 #endif
 
+// Reads one frame from Rx FIFO 0 or 1 with the HAL (Slcan, bridge mode, Rx FIFO 1).
+// The data buffer is zeroed only if a frame is waiting, not in every main loop iteration.
+// The legacy protocol always sends 64 data bytes for CAN FD: the unused bytes must be zero, not data of a previous frame.
+static bool can_read_rx_hal(can_class* inst, uint32_t fifo, FDCAN_RxHeaderTypeDef* rx_header, uint8_t* data)
+{
+    if (HAL_FDCAN_GetRxFifoFillLevel(&inst->handle, fifo) == 0)
+        return false;
+
+    memset(data, 0, 64);
+    return HAL_FDCAN_GetRxMessage(&inst->handle, fifo, rx_header, data) == HAL_OK;
+}
+
 // Process data from CAN tx/rx circular buffers
 // This function is called approx 100 times in one millisecond (on STM32G431)
 void can_process(uint8_t channel, uint32_t tick_now)
@@ -344,8 +356,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
     if (!inst->is_open)
         return;
 
-    uint8_t  can_data_buf[64] = {0};
-    char     dbg_msg_buf[100];
+    uint8_t  can_data_buf[64]; // zeroed in can_read_rx_hal() only when a frame is waiting
 
     // -------------------------- Tx Event ------------------------------------
 
@@ -400,7 +411,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
     else
 #endif
     {
-        rx_ok = HAL_FDCAN_GetRxMessage(&inst->handle, FDCAN_RX_FIFO0, &rx_header, can_data_buf) == HAL_OK;
+        rx_ok = can_read_rx_hal(inst, FDCAN_RX_FIFO0, &rx_header, can_data_buf);
         if (rx_ok)
         {
             // convert 16 bit timestamp --> 32 bit
@@ -424,7 +435,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
 
     // Rx FIFO 1 receives all packets that have been rejected by the filters -> only flash the Rx LED
     // Rx FIFO 0 and Rx FIFO 1 can store up to three packets each.
-    if (HAL_FDCAN_GetRxMessage(&inst->handle, FDCAN_RX_FIFO1, &rx_header, can_data_buf) == HAL_OK)
+    if (can_read_rx_hal(inst, FDCAN_RX_FIFO1, &rx_header, can_data_buf))
     {
 #if CHANNEL_COUNT > 1
         if (inst->bridge_active)
@@ -510,6 +521,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
             uint32_t chip_delay = inst->cur_status.TDCvalue - inst->tdc_offset;
 
             // chip_delay = 21 mtq --> 21 * 1000 / 160 = 131 ns
+            char dbg_msg_buf[100];
             sprintf(dbg_msg_buf, "Measured transceiver chip delay: %lu ns", chip_delay * 1000 / clock_MHz);
             control_send_debug_mesg(channel, dbg_msg_buf);
         }
@@ -959,7 +971,13 @@ eFeedback can_enable_busload(uint8_t channel, uint32_t interval)
     if (interval > 100)
         return FBK_ParamOutOfRange;
 
-    can_inst[channel].busload_interval = interval;
+    // Restart the measurement, otherwise the first report contains the bits counted before (or in a previous interval)
+    can_class* inst = &can_inst[channel];
+    inst->busload_interval = 0; // stop counting while the values are reset
+    inst->bit_count_total  = 0;
+    inst->busload_counter  = 0;
+    inst->old_busload_pct  = 0;
+    inst->busload_interval = interval;
     return FBK_Success;
 }
 
