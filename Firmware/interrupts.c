@@ -8,6 +8,7 @@
 #include "interrupts.h"
 #include "can.h"
 #include "led.h"
+#include "system.h"
 
 extern PCD_HandleTypeDef PCD_Handle;
 
@@ -92,17 +93,29 @@ void USB_UCPD1_2_IRQHandler()
 
 // ---------------------------------------------------------------------
 
+// Handle TIM3 update interrupt (wrap around of the 16 bit timestamp counter) for STM32G4xx
+void TIM3_IRQHandler(void)
+{
+    system_timestamp_wrap_irq();
+}
+
+// Handle TIM3 update interrupt (wrap around of the 16 bit timestamp counter) for STM32G0xx
+void TIM3_TIM4_IRQHandler(void)
+{
+    system_timestamp_wrap_irq();
+}
+
 // Handle FDCAN interrupts for STM32G4xx
 void FDCAN1_IT0_IRQHandler(void)
 {
-    // This calls HAL_FDCAN_TimestampWraparoundCallback()
+    // The timestamp wrap around is counted in TIM3_IRQHandler(). This FDCAN interrupt is currently not enabled.
     HAL_FDCAN_IRQHandler(can_get_handle(0));
 }
 
 // Handle FDCAN interrupts for STM32G0xx
 void TIM16_FDCAN_IT0_IRQHandler(void)
 {
-    // This calls HAL_FDCAN_TimestampWraparoundCallback()
+    // The timestamp wrap around is counted in TIM3_TIM4_IRQHandler(). This FDCAN interrupt is currently not enabled.
     HAL_FDCAN_IRQHandler(can_get_handle(0));
 }
 

@@ -251,6 +251,7 @@ void buf_send_fake_echo(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8
     rx_header.ErrorStateIndicator = tx_header->ErrorStateIndicator;
     rx_header.BitRateSwitch       = tx_header->BitRateSwitch;
     rx_header.FDFormat            = tx_header->FDFormat;
+    rx_header.RxTimestamp         = system_get_timestamp(); // 32 bit (the legacy fake echo has no hardware timestamp)
 
     buf_store_rx_packet_echo(channel, &rx_header, tx_data, tx_header->MessageMarker);
 }
@@ -444,8 +445,6 @@ void buf_store_rx_packet(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header, uint
 // fake_echo is only used for legacy mode
 void buf_store_rx_packet_echo(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header, uint8_t *rx_data, uint32_t fake_echo)
 {      
-    uint32_t u32_Timestamp = system_get_timestamp();    
-
     uint32_t can_id;
     if (rx_header->IdType == FDCAN_EXTENDED_ID)
         can_id = (rx_header->Identifier & CAN_MASK_29) | CAN_ID_29Bit;
@@ -484,7 +483,7 @@ void buf_store_rx_packet_echo(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header,
         frame->header.msg_type = MSG_RxFrame;
         frame->flags           = flags;
         frame->can_id          = can_id;
-        frame->timestamp       = u32_Timestamp;
+        frame->timestamp       = rx_header->RxTimestamp; // 32 bit (extended in can_process())
 
         // Append only the data bytes that are in use.
         if (GLB_UserFlags[channel] & USR_Timestamp)
@@ -511,9 +510,9 @@ void buf_store_rx_packet_echo(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header,
         // In the inefficient legacy GS protocol the timestamp comes behind the data bytes
         // For CAN FD always 64 bytes are sent over USB although only 3 data bytes may be in use.
         if (rx_header->FDFormat == FDCAN_FD_CAN)
-            frame->pack_FD.timestamp_us = u32_Timestamp;
+            frame->pack_FD.timestamp_us = rx_header->RxTimestamp; // 32 bit
         else // classic frame
-            frame->pack_classic.timestamp_us = u32_Timestamp;
+            frame->pack_classic.timestamp_us = rx_header->RxTimestamp; // 32 bit
     }
 
     buf_class* usb_buf = buf_get_inst_for_usb(channel);
@@ -531,7 +530,7 @@ void buf_store_tx_echo(uint8_t channel, FDCAN_TxEventFifoTypeDef* tx_event)
     k_Echo.header.size     = sizeof(kTxEchoElmue);
     k_Echo.header.msg_type = MSG_TxEcho;
     k_Echo.marker          = tx_event->MessageMarker;
-    k_Echo.timestamp       = system_get_timestamp();
+    k_Echo.timestamp       = tx_event->TxTimestamp; // 32 bit (extended in can_process())
 
     if ((GLB_UserFlags[channel] & USR_Timestamp) == 0)
         k_Echo.header.size -= 4;

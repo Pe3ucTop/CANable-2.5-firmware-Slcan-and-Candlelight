@@ -122,6 +122,9 @@ eFeedback can_open(uint8_t channel, uint32_t mode)
         // Reset all CAN instances FDCAN1, FDCAN2, FDCAN3 only if no channel is open
         __HAL_RCC_FDCAN_FORCE_RESET();
         __HAL_RCC_FDCAN_RELEASE_RESET();
+
+        // If all CAN channels are closed -> start the timestamps at zero
+        system_reset_timestamps();
     }
 
     buf_clear_fifos(channel, true, true);
@@ -181,6 +184,15 @@ eFeedback can_open(uint8_t channel, uint32_t mode)
 
     // sets inst->handle.State == HAL_FDCAN_STATE_READY
     if (HAL_FDCAN_Init(&inst->handle) != HAL_OK)
+        return FBK_ErrorFromHAL; // error detail in inst->handle.ErrorCode
+
+    // ---------------- Rx/Tx Timestamps ------------------
+
+    // The FDCAN peripheral captures a 16 bit timestamp in each Rx packet and Tx event.
+    // The timestamp is taken from Timer 3 (see system.c) which wraps around every 65.536 ms.
+    // The wrap around is counted by the TIM3 interrupt and the 16 bit value is extended to 32 bit in system_extend_timestamp().
+    if (HAL_FDCAN_ConfigTimestampCounter(&inst->handle, FDCAN_TIMESTAMP_PRESC_1)  != HAL_OK || // use no prescaler
+        HAL_FDCAN_EnableTimestampCounter(&inst->handle, FDCAN_TIMESTAMP_EXTERNAL) != HAL_OK)   // use timer TIM3 (see system.c)
         return FBK_ErrorFromHAL; // error detail in inst->handle.ErrorCode
 
     // ------------------ Init bus load ------------------------
@@ -343,6 +355,8 @@ void can_process(uint8_t channel, uint32_t tick_now)
         // A marker of zero must not send an echo to the host! (forwarded bridge packets)
         if ((GLB_UserFlags[channel] & USR_TxEcho) && tx_event.MessageMarker > 0)
         {
+            // convert 16 bit timestamp --> 32 bit
+            tx_event.TxTimestamp = system_extend_timestamp(tx_event.TxTimestamp);
             buf_store_tx_echo(channel, &tx_event);
         }
         
@@ -369,6 +383,8 @@ void can_process(uint8_t channel, uint32_t tick_now)
     FDCAN_RxHeaderTypeDef rx_header;
     if (HAL_FDCAN_GetRxMessage(&inst->handle, FDCAN_RX_FIFO0, &rx_header, can_data_buf) == HAL_OK)
     {
+        // convert 16 bit timestamp --> 32 bit
+        rx_header.RxTimestamp = system_extend_timestamp(rx_header.RxTimestamp);
         buf_store_rx_packet(channel, &rx_header, can_data_buf);
 
 #if CHANNEL_COUNT > 1

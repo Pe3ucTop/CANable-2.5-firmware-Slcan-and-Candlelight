@@ -13,7 +13,8 @@
 extern uint32_t _etext;
 
 uint32_t          canfd_clock;
-TIM_HandleTypeDef timer2 = {0};
+TIM_HandleTypeDef timer3 = {0};
+volatile uint32_t  timestamp_wrap = 0; // wrap around counter of the 16 bit timer 3
 
 // private functions
 bool system_init_timestamp();
@@ -183,33 +184,128 @@ bool system_init(void)
 
 // --------------------------------------------
 
-// Configure 32 bit Timer 2 as 1 탎 timer (1 MHz). 
+// Configure Timer 3 as 16 bit 1 탎 timer (1 MHz). Timer 3 uses PCLK1 input.
+// The FDCAN Rx and Tx Echo timestamps are based on this timer (HAL_FDCAN_EnableTimestampCounter(FDCAN_TIMESTAMP_EXTERNAL) in can.c).
+// TIM3 is a 16 bit timer on STM32G4 and STM32G0B1. It wraps around every 65.536 ms.
+// The update interrupt of TIM3 counts the wrap arounds in timestamp_wrap to extend the counter to 32 bit.
+// STM32G431/G473:
+//     PCLK1 = 160 MHz / (APB1CLKDivider == 2) = 80 MHz
+//     But there is a special rule that this timer runs at 2 x PCLK1 if APB1CLKDivider == 2
+//     Timer Clock = PCLK1 x 2 = 160 MHz = SystemCoreClock
+// STM32G0B1:
+//     PCLK1 = 60 MHz / (APB1CLKDivider == 1) = 60 MHz
+//     Timer Clock = PCLK1 x 1 = 60 MHz = SystemCoreClock
 bool system_init_timestamp()
 {
-    __HAL_RCC_TIM2_CLK_ENABLE();
+    __HAL_RCC_TIM3_CLK_ENABLE();
 
-    // Timer 2 uses PCLK1
-    // STM32G431:
-    //     PCLK1 = 160 MHz / (APB1CLKDivider == 2) = 80 MHz
-    //     But there is a special rule that this timer runs at 2 x PCLK1 if APB1CLKDivider == 2
-    //     Timer Clock = PCLK1 x 2 = 160 MHz = SystemCoreClock
-    // STM32G0B1: 
-    //     PCLK1 = 60 MHz / (APB1CLKDivider == 1) = 60 MHz
-    //     Timer Clock = PCLK1 x 1 = 60 MHz = SystemCoreClock
-    timer2.Instance               = TIM2;
-    timer2.Init.Prescaler         = (SystemCoreClock / 1000000) - 1; // 1 MHz tick
-    timer2.Init.Period            = 0xFFFFFFFF;
-    timer2.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    timer2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    timer3.Instance               = TIM3;
+    timer3.Init.Prescaler         = (SystemCoreClock / 1000000) - 1; // 1 MHz tick
+    timer3.Init.Period            = 0xFFFF; // 16 bit
+    timer3.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    timer3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
 
-    return (HAL_TIM_Base_Init (&timer2) == HAL_OK &&
-            HAL_TIM_Base_Start(&timer2) == HAL_OK);
+    if (HAL_TIM_Base_Init(&timer3) != HAL_OK)
+        return false;
+
+    // HAL_TIM_Base_Init() generated an update event. Discard it, it is not a wrap around.
+    timestamp_wrap = 0;
+    __HAL_TIM_CLEAR_FLAG(&timer3, TIM_FLAG_UPDATE);
+
+    // Enable the update interrupt (= wrap around of the 16 bit counter) and start the timer.
+    // The wrap around is counted in the TIM3 interrupt and not in the FDCAN interrupt (HAL_FDCAN_TimestampWraparoundCallback),
+    // because the FDCAN interrupt exists only for FDCAN1 and is only active while this channel is open.
+    // But TIM3 (and the FDCAN timestamp counter that uses it) runs for all channels.
+    if (HAL_TIM_Base_Start_IT(&timer3) != HAL_OK)
+        return false;
+
+#if defined(STM32G0xx)
+    HAL_NVIC_SetPriority(TIM3_TIM4_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ  (TIM3_TIM4_IRQn);
+#else
+    HAL_NVIC_SetPriority(TIM3_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ  (TIM3_IRQn);
+#endif
+    return true;
 }
 
-// Get timestamp with 1 탎 precision
+// Called by interrupt every 65.536 ms from TIM3_IRQHandler() / TIM3_TIM4_IRQHandler() in interrupts.c
+// It extends Timer 3 from 16 bit to 32 bit.
+void system_timestamp_wrap_irq()
+{
+    if (TIM3->SR & TIM_SR_UIF)
+    {
+        TIM3->SR = ~TIM_SR_UIF; // rc_w0: writing 0 clears the flag, writing 1 has no effect
+        timestamp_wrap ++;
+    }
+}
+
+// Reset timer 3 (CAN packet timestamps) to zero
+void system_reset_timestamps()
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    TIM3->CNT = 0;
+    TIM3->SR  = ~TIM_SR_UIF;
+    timestamp_wrap = 0;
+
+    if (!primask)
+        __enable_irq();
+}
+
+// Read the wrap around counter and the 16 bit counter of TIM3 as one consistent pair.
+// The wrap interrupt may have been delayed (interrupts disabled, higher priority interrupt running).
+// In this case the update flag UIF is still set and the wrap around has not yet been counted --> add it here.
+// The flag is read before and after the counter to detect a wrap around that happens between the two reads.
+// Interrupts are disabled while reading, so timestamp_wrap cannot change in the meantime.
+static void system_read_time(uint32_t* wrap, uint32_t* cnt)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    uint32_t uif_before, uif_after, counter;
+    do
+    {
+        uif_before = TIM3->SR & TIM_SR_UIF;
+        counter    = TIM3->CNT & 0xFFFF;
+        uif_after  = TIM3->SR & TIM_SR_UIF;
+    }
+    while (uif_before != uif_after);
+
+    *wrap = timestamp_wrap + (uif_after ? 1 : 0);
+    *cnt  = counter;
+
+    if (!primask)
+        __enable_irq();
+}
+
+// Get the current timestamp with 1 탎 precision as a 32 bit value.
+// This is the same time base that the FDCAN hardware uses for FDCAN_RxHeaderTypeDef.RxTimestamp and FDCAN_TxEventFifoTypeDef.TxTimestamp
+// (Timer 3 provides the low 16 bit. The high 16 bit come from the wrap around counter).
+// Used for messages that have no hardware timestamp (errors, bus load, fake echo, debug).
 uint32_t system_get_timestamp()
 {
-    return TIM2->CNT;
+    uint32_t wrap, cnt;
+    system_read_time(&wrap, &cnt);
+    return (wrap << 16) | cnt;
+}
+
+// Converts the 16 bit hardware timestamp from FDCAN (RxTimestamp / TxTimestamp) into a 32 bit timestamp.
+// The hardware timestamp was captured in the past (when the packet was received or sent) and is processed later in the main loop.
+// If Timer 3 has wrapped around in the meantime, the wrap counter is already one step ahead.
+// This is detected here: A captured value that is GREATER than the current counter value is from the previous 65 ms period.
+// This works only if the packet is processed less than 65.536 ms after it has been captured.
+uint32_t system_extend_timestamp(uint32_t captured_16bit)
+{
+    uint32_t wrap, cnt;
+    system_read_time(&wrap, &cnt);
+
+    captured_16bit &= 0xFFFF;
+    if (captured_16bit > cnt)
+        wrap --; // Timer 3 has wrapped around since the packet was captured
+
+    return (wrap << 16) | captured_16bit;
 }
 
 uint32_t system_get_can_clock()
