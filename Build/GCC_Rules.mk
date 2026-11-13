@@ -103,6 +103,13 @@ CFLAGS += -DTARGET_MCU=\"$(TARGET_MCU)\"
 CFLAGS += -DMCU_SERIE=\"$(MCU_SERIE)\"
 CFLAGS += -DHSE_VALUE=$(QUARTZ_FREQU)
 CFLAGS += -DFIRMWARE_VERSION_BCD=$(FIRMWARE_VERSION)
+
+# Git commit of the source code for the debug output, e.g. "d7f1a58" or "d7f1a58-dirty" with uncommitted changes.
+# Only passed to build_info.c. If git is not available the commit is not shown.
+GIT_REV := $(strip $(shell git describe --always --dirty --abbrev=7 2>$(if $(filter Windows_NT,$(OS)),NUL,/dev/null)))
+ifneq ($(GIT_REV),)
+    BUILD_INFO_FLAGS = -DGIT_REV=\"$(GIT_REV)\"
+endif
 CFLAGS += -DUSER_VECT_TAB_ADDRESS
 
 # default action: build the user application
@@ -161,7 +168,7 @@ $(FIRM_BUILD_DIR):
 #######################################
 
 # list of common source files
-SOURCES = main.c system_$(MCU_SERIE).c system.c interrupts.c can.c error.c led.c dfu.c utils.c usb_ctrlreq.c usb_ioreq.c usb_core.c usb_lowlevel.c 
+SOURCES = main.c system_$(MCU_SERIE).c system.c interrupts.c can.c error.c led.c dfu.c utils.c usb_ctrlreq.c usb_ioreq.c usb_core.c usb_lowlevel.c build_info.c
 
 # list of user program objects
 OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(SOURCES:.c=.o)))
@@ -186,6 +193,13 @@ $(BUILD_TRUNK).elf: $(OBJECTS) $(FIRM_OBJECTS) $(CUBELIB)
 
 $(BUILD_DIR)/%.o: Firmware/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $^
+
+# build_info.c is compiled on every build, so the build date / time and the git commit are always current
+$(BUILD_DIR)/build_info.o: Firmware/build_info.c FORCE | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(BUILD_INFO_FLAGS) -c -o $@ $<
+
+.PHONY: FORCE
+FORCE:
 
 $(BUILD_DIR)/system_$(MCU_SERIE).o: $(CONFIG_DIR)/system_$(MCU_SERIE).c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c -o $@ $^

@@ -12,6 +12,7 @@
 #include "control.h"
 #include "buffer.h"
 #include "system.h"
+#include "build_info.h"
 
 #define SECOND_SAMPL_POINT_PERCENT     50  // Secondary Sample Point at 50% of data bit for TDC compensation
 #define CAN_TX_TIMEOUT                500  // after 500 ms cancel pending Tx requests --> clear FIFO and packet buffer
@@ -661,6 +662,10 @@ void can_print_info(uint8_t channel)
     can_class* inst = &can_inst[channel];
 
     char buf[200];
+
+    // Firmware version, build date / time and git commit: "Firmware 26.10.01, built 2026-11-13 14:05:33, git d7f1a58"
+    control_send_debug_mesg(channel, (char*)build_info_get());
+
     if (inst->handle.Init.Mode != FDCAN_MODE_NORMAL)
     {
         char* mode = "Invalid";
