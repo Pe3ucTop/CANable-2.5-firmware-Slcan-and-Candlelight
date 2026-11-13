@@ -679,7 +679,9 @@ bool USB_IRQ_CustomRequest(USBD_SetupReqTypedef *req)
 
 // This function is called from the main loop only after usb_buf->TxBusy == false.
 // Send frame(s) to the host on IN endpoint, either kHostFrameLegacy or kRxFrameElmue or kBlob
-void USBD_SendInDataToHost(uint8_t channel, uint8_t* buf, uint16_t len)
+// buf points directly into the ring buffer (buf_class.ring), it stays valid until buf_release_inflight() is called in USB_IRQ_DataIn().
+// skip_zlp_if_pending is only set for the opt-in stream mode (ELM_DevFlagStreamUsb).
+void USBD_SendInDataToHost(uint8_t channel, uint8_t* buf, uint16_t len, bool skip_zlp_if_pending)
 {
     // Legacy protocol routes all CAN channels through interface 0
     if (!GLB_ProtoElmue)
@@ -687,7 +689,10 @@ void USBD_SendInDataToHost(uint8_t channel, uint8_t* buf, uint16_t len)
 
     buf_class* usb_buf = buf_get_instance(channel);
     usb_buf->TxBusy  = true;
-    usb_buf->SendZLP = len > 0 && (len % EP_DATA_PACKET_SIZE) == 0;
+    // A ZLP terminates a transfer whose last packet has exactly the maximum packet size.
+    // If the transfer fills the 2048 byte read buffer of the host completely, the host completes it without a ZLP.
+    usb_buf->SendZLP = len > 0 && (len % EP_DATA_PACKET_SIZE) == 0 && len < MAX_BLOB_SIZE;
+    usb_buf->SkipZLP = skip_zlp_if_pending;
 
     // IMPORTANT:
     // USBD_LL_Transmit does not copy the frame data to another buffer.
@@ -713,6 +718,7 @@ void USBD_AbortInTransfer(uint8_t channel)
     system_disable_irq();
     USBD_LL_FlushEP(EndpointsIN[channel]);
     usb_buf->SendZLP = false;
+    usb_buf->SkipZLP = false;
     usb_buf->TxBusy  = false;
     system_enable_irq();
 }
@@ -731,6 +737,15 @@ uint8_t USB_IRQ_DataIn(uint8_t epnum)
     {
         usb_buf->SendZLP = false;
 
+        // Opt-in stream mode only: the next transfer follows immediately --> no ZLP.
+        // Without ELM_DevFlagStreamUsb the ZLP is ALWAYS sent (existing hosts hang or lose data otherwise).
+        if (usb_buf->SkipZLP && buf_has_pending(usb_buf))
+        {
+            buf_release_inflight(usb_buf);
+            usb_buf->TxBusy = false;
+            return USBD_OK;
+        }
+
         // Send ZLP
         // A ZLP is a USB packet that contains no data payload. It's length is zero.
         // ZLP's are important to signal the end of a data transfer when the last packet sent
@@ -741,6 +756,8 @@ uint8_t USB_IRQ_DataIn(uint8_t epnum)
     }
     else
     {
+        // the data in the ring buffer has been sent completely --> free it
+        buf_release_inflight(usb_buf);
         usb_buf->TxBusy = false;
     }
     return USBD_OK;

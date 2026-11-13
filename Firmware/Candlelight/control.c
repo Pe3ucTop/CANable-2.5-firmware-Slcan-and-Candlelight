@@ -65,7 +65,8 @@ void control_init()
                                    GS_DevFlagBitTimingFD    |
                                    GS_DevFlagGetErrorState  |
                                    ELM_DevFlagProtocolElmue |
-                                   ELM_DevFlagSendUsbBlobs;
+                                   ELM_DevFlagSendUsbBlobs  |
+                                   ELM_DevFlagStreamUsb;
     if (SET_TermPins[0] > 0)
         GS_CapabilityClassic.feature |= GS_DevFlagTermination;
 
@@ -456,6 +457,7 @@ void control_setup_OUT_data()
             if (GLB_ProtoElmue)
             {
                 if (dev_Mode->flags & ELM_DevFlagSendUsbBlobs) GLB_UserFlags[channel] |= USR_SendBlobs;
+                if (dev_Mode->flags & ELM_DevFlagStreamUsb)    GLB_UserFlags[channel] |= USR_StreamUsb;
 
                 // When the ElmüSoft protocol is enabled, also debug messages and error reports are enabled by default.
                 for (int C=0; C<CHANNEL_COUNT; C++)

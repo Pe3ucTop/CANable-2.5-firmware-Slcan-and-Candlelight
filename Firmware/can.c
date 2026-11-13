@@ -329,6 +329,12 @@ void can_send_packet(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t*
     // When an ACK is received HAL_FDCAN_GetTxEvent() will return the Tx Event and the Tx LED will be flashed.
 }
 
+#if CHANNEL_COUNT > 1
+#define CAN_BRIDGE_ACTIVE(i)  ((i)->bridge_active)
+#else
+#define CAN_BRIDGE_ACTIVE(i)  false
+#endif
+
 // Process data from CAN tx/rx circular buffers
 // This function is called approx 100 times in one millisecond (on STM32G431)
 void can_process(uint8_t channel, uint32_t tick_now)
@@ -381,16 +387,34 @@ void can_process(uint8_t channel, uint32_t tick_now)
     // Rx FIFO 0 receives all packets that have been accepted by the filters -> write to the USB buffer
     // Rx FIFO 0 and Rx FIFO 1 can store up to three packets each.
     FDCAN_RxHeaderTypeDef rx_header;
-    if (HAL_FDCAN_GetRxMessage(&inst->handle, FDCAN_RX_FIFO0, &rx_header, can_data_buf) == HAL_OK)
+    bool rx_ok;
+#if defined(Candlelight)
+    // Fast path: the Rx FIFO element is read directly from the message RAM and the minimized message is written
+    // straight into the USB ring buffer (no intermediate copies). rx_header is filled only for the bus load calculation.
+    // If bridge mode is active the packet is needed as header + data --> use the HAL path.
+    if (!CAN_BRIDGE_ACTIVE(inst))
     {
-        // convert 16 bit timestamp --> 32 bit
-        rx_header.RxTimestamp = system_extend_timestamp(rx_header.RxTimestamp);
-        buf_store_rx_packet(channel, &rx_header, can_data_buf);
+        rx_ok = buf_rx_fifo0_direct(channel, &inst->handle, &rx_header);
+    }
+    else
+#endif
+    {
+        rx_ok = HAL_FDCAN_GetRxMessage(&inst->handle, FDCAN_RX_FIFO0, &rx_header, can_data_buf) == HAL_OK;
+        if (rx_ok)
+        {
+            // convert 16 bit timestamp --> 32 bit
+            rx_header.RxTimestamp = system_extend_timestamp(rx_header.RxTimestamp);
+            buf_store_rx_packet(channel, &rx_header, can_data_buf);
 
 #if CHANNEL_COUNT > 1
-        if (inst->bridge_active)
-            can_forward_bridge_packet(inst, &rx_header, can_data_buf);
+            if (inst->bridge_active)
+                can_forward_bridge_packet(inst, &rx_header, can_data_buf);
 #endif
+        }
+    }
+
+    if (rx_ok)
+    {
         // for bus load calculation
         inst->bit_count_total += can_calc_bit_count_in_frame(inst, rx_header.DataLength, rx_header.RxFrameType, rx_header.IdType, rx_header.FDFormat, rx_header.BitRateSwitch);
 

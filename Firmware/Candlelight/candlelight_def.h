@@ -132,6 +132,12 @@ typedef enum // transferred as 32 bit
     // No additional flag is required to indicate this feature.
     // Marc Kleine Budde uses a completely incompatible struct to transmit the filter settings.
 //  MKB_DevFlagFilter                 = 0x10000, // bit 16
+
+    // OPT-IN, default OFF. IN: Send the Rx messages of the ring buffer as a header-less stream: several messages are sent in one USB transfer
+    // WITHOUT a kBlob header, and the Zero Length Packet after a transfer of 64*n bytes is skipped if more data is already waiting.
+    // The host must be able to split the stream into messages using kHeader.size and must not assume that a USB transfer ends with a short packet.
+    // Current hosts do NOT support this. Without this flag a transfer of 64*n bytes is always terminated with a ZLP.
+    ELM_DevFlagStreamUsb              = 0x20000, // bit 17
 } eDeviceFlags;
 
 // ==============================================================================
