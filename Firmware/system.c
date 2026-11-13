@@ -13,8 +13,14 @@
 extern uint32_t _etext;
 
 uint32_t          canfd_clock;
-TIM_HandleTypeDef timer3 = {0};
-volatile uint32_t  timestamp_wrap = 0; // wrap around counter of the 16 bit timer 3
+
+// Timestamp timers (see system_init_timestamp()):
+//   TIM2 = 32 bit master,  TIM3 = low 16 bit of the chain, TIM4 = high 16 bit of the chain
+static volatile bool     chain_ok       = false; // TIM3 -> TIM4 chain verified by the self test in system_init_timestamp()
+static volatile bool     trigger_start  = true;  // TIM3 is started by the TRGO of TIM2 (otherwise by software)
+static volatile uint32_t sof_seq        = 0;     // sequence counter (odd while the SOF values are being written)
+static volatile uint32_t sof_time       = 0;     // TIM2 latched at the last USB SOF
+static volatile uint16_t sof_frame      = 0;     // USB frame number (11 bit) of the last SOF
 
 // private functions
 bool system_init_timestamp();
@@ -184,128 +190,193 @@ bool system_init(void)
 
 // --------------------------------------------
 
-// Configure Timer 3 as 16 bit 1 µs timer (1 MHz). Timer 3 uses PCLK1 input.
-// The FDCAN Rx and Tx Echo timestamps are based on this timer (HAL_FDCAN_EnableTimestampCounter(FDCAN_TIMESTAMP_EXTERNAL) in can.c).
-// TIM3 is a 16 bit timer on STM32G4 and STM32G0B1. It wraps around every 65.536 ms.
-// The update interrupt of TIM3 counts the wrap arounds in timestamp_wrap to extend the counter to 32 bit.
-// STM32G431/G473:
-//     PCLK1 = 160 MHz / (APB1CLKDivider == 2) = 80 MHz
-//     But there is a special rule that this timer runs at 2 x PCLK1 if APB1CLKDivider == 2
+// ---------------------------------------------------------------------------------------------------
+// Timestamp timers: TIM2 || (TIM3 -> TIM4), all at 1 MHz (1 us), clocked by PCLK1 (see below)
+//
+//   TIM2 (32 bit)  free running, MASTER with TRGO = Enable. Used for system_get_timestamp() and the USB SOF latch.
+//   TIM3 (16 bit)  low 16 bit. SLAVE of TIM2 in trigger mode (starts together with TIM2). TRGO = Update (= overflow).
+//                  This is the external timestamp counter of FDCAN (FDCAN_TIMESTAMP_EXTERNAL in can.c).
+//   TIM4 (16 bit)  high 16 bit. SLAVE of TIM3 in external clock mode 1: counts the overflows of TIM3.
+//
+//   TIM2->CNT == (TIM4->CNT << 16) | TIM3->CNT   (except for a few timer clocks right after each tick, see TIMER_CHAIN.md)
+//
+// There is no interrupt. TIM2, TIM3, TIM4 must have the same PSC and are always (re)started by timestamps_restart().
+//
+// STM32G431/G473: PCLK1 = 160 MHz / (APB1CLKDivider == 2) = 80 MHz
+//     But there is a special rule that these timers run at 2 x PCLK1 if APB1CLKDivider == 2
 //     Timer Clock = PCLK1 x 2 = 160 MHz = SystemCoreClock
-// STM32G0B1:
-//     PCLK1 = 60 MHz / (APB1CLKDivider == 1) = 60 MHz
+// STM32G0B1: PCLK1 = 60 MHz / (APB1CLKDivider == 1) = 60 MHz
 //     Timer Clock = PCLK1 x 1 = 60 MHz = SystemCoreClock
+//
+// Internal trigger inputs (TIMx_SMCR.TS): The same values are used for STM32G4 and STM32G0B1.
+//   TIM3 takes TIM2 as trigger = ITR1.   TIM4 takes TIM3 as trigger = ITR2.
+//   STM32G4 : ITRx numbering of RM0440 (ITR0=TIM1, ITR1=TIM2, ITR2=TIM3, ITR3=TIM4, ...)
+//   STM32G0 : to be verified in RM0444 "TIMx internal trigger connection" (checked by the self test).
+#define TS_TIM3_FROM_TIM2   (TIM_SMCR_TS_0)                    // ITR1
+#define TS_TIM4_FROM_TIM3   (TIM_SMCR_TS_1)                    // ITR2
+#define SMS_TRIGGER_MODE    (TIM_SMCR_SMS_1 | TIM_SMCR_SMS_2)  // 0b0110: the trigger starts the counter (CEN)
+#define SMS_EXT_CLOCK_1     (TIM_SMCR_SMS_0 | TIM_SMCR_SMS_1 | TIM_SMCR_SMS_2) // 0b0111: rising edges of the trigger clock the counter
+
+// Stop all three timers, set all counters AND prescaler counters to the same state and restart them synchronously.
+// preload is the 32 bit start value (0 for normal operation, 0xFFFF for the self test).
+// The caller must disable interrupts if other contexts read the time.
+static void timestamps_restart(uint32_t preload)
+{
+    uint32_t psc = (SystemCoreClock / 1000000) - 1; // 1 MHz tick
+
+    TIM2->CR1 = 0; TIM3->CR1 = 0; TIM4->CR1 = 0; // stop (also clears CEN that was set by the trigger in TIM3)
+    TIM2->SMCR = 0; TIM3->SMCR = 0; TIM4->SMCR = 0; // TIM4 must not see the update pulse that TIM3 generates below
+
+    TIM2->CR2 = TIM_CR2_MMS_0; // TRGO = Enable (CEN)
+    TIM3->CR2 = TIM_CR2_MMS_1; // TRGO = Update (overflow)
+    TIM4->CR2 = 0;
+
+    TIM2->PSC = psc; TIM3->PSC = psc; TIM4->PSC = 0; // TIM4 counts 1 per TIM3 overflow
+    TIM2->ARR = 0xFFFFFFFF; TIM3->ARR = 0xFFFF; TIM4->ARR = 0xFFFF; // ARR preload is disabled (CR1 = 0)
+
+    // Update event: loads PSC and clears the prescaler counter and CNT
+    TIM2->EGR = TIM_EGR_UG; TIM3->EGR = TIM_EGR_UG; TIM4->EGR = TIM_EGR_UG;
+    TIM2->CNT = preload; TIM3->CNT = preload & 0xFFFF; TIM4->CNT = preload >> 16;
+    TIM2->SR = 0; TIM3->SR = 0; TIM4->SR = 0;
+
+    // The chain timer is enabled first. It waits for the overflow of TIM3.
+    TIM4->SMCR = TS_TIM4_FROM_TIM3;
+    TIM4->SMCR = TS_TIM4_FROM_TIM3 | SMS_EXT_CLOCK_1;
+    TIM4->SR   = 0;
+    TIM4->CR1  = TIM_CR1_CEN;
+
+    if (trigger_start)
+    {
+        TIM3->SMCR = TS_TIM3_FROM_TIM2;
+        TIM3->SMCR = TS_TIM3_FROM_TIM2 | SMS_TRIGGER_MODE;
+        TIM3->SR   = 0;
+    }
+    else TIM3->CR1 = TIM_CR1_CEN; // fallback if the trigger does not work (TIM3 starts a few clocks after TIM2)
+
+    TIM2->CR1 = TIM_CR1_CEN; // start TIM2 --> TRGO (Enable) --> starts TIM3
+}
+
+// Configure and start TIM2, TIM3, TIM4 and verify that they run in sync.
 bool system_init_timestamp()
 {
+    __HAL_RCC_TIM2_CLK_ENABLE();
     __HAL_RCC_TIM3_CLK_ENABLE();
+    __HAL_RCC_TIM4_CLK_ENABLE();
 
-    timer3.Instance               = TIM3;
-    timer3.Init.Prescaler         = (SystemCoreClock / 1000000) - 1; // 1 MHz tick
-    timer3.Init.Period            = 0xFFFF; // 16 bit
-    timer3.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    timer3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    // Self test: Start with 0x0000FFFF. After 1 us TIM3 must overflow and TIM4 must count 1.
+    trigger_start = true;
+    chain_ok      = false;
+    timestamps_restart(0xFFFF);
 
-    if (HAL_TIM_Base_Init(&timer3) != HAL_OK)
-        return false;
+    for (uint32_t i = 0; i < 200000 && TIM2->CNT < 0x10005; i++) { } // wait ~5 us (the loop is only a timeout)
 
-    // HAL_TIM_Base_Init() generated an update event. Discard it, it is not a wrap around.
-    timestamp_wrap = 0;
-    __HAL_TIM_CLEAR_FLAG(&timer3, TIM_FLAG_UPDATE);
-
-    // Enable the update interrupt (= wrap around of the 16 bit counter) and start the timer.
-    // The wrap around is counted in the TIM3 interrupt and not in the FDCAN interrupt (HAL_FDCAN_TimestampWraparoundCallback),
-    // because the FDCAN interrupt exists only for FDCAN1 and is only active while this channel is open.
-    // But TIM3 (and the FDCAN timestamp counter that uses it) runs for all channels.
-    if (HAL_TIM_Base_Start_IT(&timer3) != HAL_OK)
-        return false;
-
-#if defined(STM32G0xx)
-    HAL_NVIC_SetPriority(TIM3_TIM4_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ  (TIM3_TIM4_IRQn);
-#else
-    HAL_NVIC_SetPriority(TIM3_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ  (TIM3_IRQn);
-#endif
-    return true;
-}
-
-// Called by interrupt every 65.536 ms from TIM3_IRQHandler() / TIM3_TIM4_IRQHandler() in interrupts.c
-// It extends Timer 3 from 16 bit to 32 bit.
-void system_timestamp_wrap_irq()
-{
-    if (TIM3->SR & TIM_SR_UIF)
+    if (TIM3->CNT == 0xFFFF) // TIM3 did not start --> wrong ITR for TIM2 -> TIM3
+        trigger_start = false;
+    else
     {
-        TIM3->SR = ~TIM_SR_UIF; // rc_w0: writing 0 clears the flag, writing 1 has no effect
-        timestamp_wrap ++;
+        uint32_t t2 = TIM2->CNT;
+        uint32_t t4 = TIM4->CNT;
+        uint32_t t3 = TIM3->CNT;
+        int32_t  diff = (int32_t)(t2 - ((t4 << 16) | t3));
+        chain_ok = (t4 == 1 && diff >= -1 && diff <= 1);
     }
+
+    timestamps_restart(0); // start at zero
+    for (uint32_t i = 0; i < 200000 && TIM3->CNT == 0; i++) { } // wait until running (also checks the software start fallback)
+    return true; // On error: chain_ok == false --> system_get_timestamp() and the 32 bit extension use TIM2 only.
 }
 
-// Reset timer 3 (CAN packet timestamps) to zero
+// Reset all timestamps to zero. TIM2, TIM3 and TIM4 are restarted synchronously.
 void system_reset_timestamps()
 {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
 
-    TIM3->CNT = 0;
-    TIM3->SR  = ~TIM_SR_UIF;
-    timestamp_wrap = 0;
+    timestamps_restart(0);
 
     if (!primask)
         __enable_irq();
 }
 
-// Read the wrap around counter and the 16 bit counter of TIM3 as one consistent pair.
-// The wrap interrupt may have been delayed (interrupts disabled, higher priority interrupt running).
-// In this case the update flag UIF is still set and the wrap around has not yet been counted --> add it here.
-// The flag is read before and after the counter to detect a wrap around that happens between the two reads.
-// Interrupts are disabled while reading, so timestamp_wrap cannot change in the meantime.
-static void system_read_time(uint32_t* wrap, uint32_t* cnt)
+// Read the chain as high (TIM4) and low (TIM3) 16 bit without interrupts.
+// TIM4 counts the TIM3 overflow a few timer clocks AFTER TIM3 has become zero (propagation delay of the trigger).
+// While TIM3->CNT == 0 (1 us) TIM4 may therefore not yet be updated -> wait until TIM3 > 0.
+// If TIM4 changes while reading, TIM3 has overflowed in between -> read again.
+static void system_read_time(uint32_t* hi, uint32_t* lo)
 {
-    uint32_t primask = __get_PRIMASK();
-    __disable_irq();
-
-    uint32_t uif_before, uif_after, counter;
-    do
+    if (!chain_ok) // fallback: TIM2 is a 32 bit counter that is always consistent
     {
-        uif_before = TIM3->SR & TIM_SR_UIF;
-        counter    = TIM3->CNT & 0xFFFF;
-        uif_after  = TIM3->SR & TIM_SR_UIF;
+        uint32_t t = TIM2->CNT;
+        *hi = t >> 16;
+        *lo = t & 0xFFFF;
+        return;
     }
-    while (uif_before != uif_after);
 
-    *wrap = timestamp_wrap + (uif_after ? 1 : 0);
-    *cnt  = counter;
-
-    if (!primask)
-        __enable_irq();
+    uint32_t h, l;
+    for (int i = 0; i < 1000; i++) // limit: the loop runs 20 times at most
+    {
+        h = TIM4->CNT;
+        l = TIM3->CNT;
+        if (l != 0 && TIM4->CNT == h)
+            break;
+    }
+    *hi = h;
+    *lo = l;
 }
 
-// Get the current timestamp with 1 µs precision as a 32 bit value.
-// This is the same time base that the FDCAN hardware uses for FDCAN_RxHeaderTypeDef.RxTimestamp and FDCAN_TxEventFifoTypeDef.TxTimestamp
-// (Timer 3 provides the low 16 bit. The high 16 bit come from the wrap around counter).
-// Used for messages that have no hardware timestamp (errors, bus load, fake echo, debug).
+// Get the current timestamp with 1 us precision as a 32 bit value.
+// TIM2 runs at the same 1 MHz as the chain TIM3/TIM4 (and the FDCAN hardware timestamps) --> same time base.
+// Used for messages that have no hardware timestamp (errors, bus load, fake echo, GS_ReqGetTimestamp).
 uint32_t system_get_timestamp()
 {
-    uint32_t wrap, cnt;
-    system_read_time(&wrap, &cnt);
-    return (wrap << 16) | cnt;
+    return TIM2->CNT;
 }
 
 // Converts the 16 bit hardware timestamp from FDCAN (RxTimestamp / TxTimestamp) into a 32 bit timestamp.
 // The hardware timestamp was captured in the past (when the packet was received or sent) and is processed later in the main loop.
-// If Timer 3 has wrapped around in the meantime, the wrap counter is already one step ahead.
-// This is detected here: A captured value that is GREATER than the current counter value is from the previous 65 ms period.
+// A captured value that is GREATER than the current TIM3 value is from the previous 65.536 ms period.
 // This works only if the packet is processed less than 65.536 ms after it has been captured.
 uint32_t system_extend_timestamp(uint32_t captured_16bit)
 {
-    uint32_t wrap, cnt;
-    system_read_time(&wrap, &cnt);
+    uint32_t hi, lo;
+    system_read_time(&hi, &lo);
 
     captured_16bit &= 0xFFFF;
-    if (captured_16bit > cnt)
-        wrap --; // Timer 3 has wrapped around since the packet was captured
+    if (captured_16bit > lo)
+        hi --; // TIM3 has wrapped around since the packet was captured
 
-    return (wrap << 16) | captured_16bit;
+    return (hi << 16) | captured_16bit;
+}
+
+// Called from the USB interrupt (interrupts.c) at each Start Of Frame (every 1 ms).
+// tim2_cnt = TIM2->CNT read at the beginning of the interrupt, frame = 11 bit USB frame number.
+void system_sof_latch(uint32_t tim2_cnt, uint16_t frame)
+{
+    sof_seq ++;           // odd: update in progress
+    __DMB();
+    sof_time  = tim2_cnt;
+    sof_frame = frame;
+    __DMB();
+    sof_seq ++;           // even: values valid
+}
+
+// Get the TIM2 value and the frame number of the last USB SOF and the current TIM2 value.
+// Returns false if no SOF has been received yet.
+bool system_get_sof_time(uint32_t* sof_timestamp, uint16_t* frame, uint32_t* now)
+{
+    uint32_t seq;
+    do
+    {
+        seq = sof_seq;
+        __DMB();
+        *sof_timestamp = sof_time;
+        *frame         = sof_frame;
+        __DMB();
+    }
+    while ((seq & 1) || seq != sof_seq);
+
+    *now = TIM2->CNT;
+    return seq != 0;
 }
 
 uint32_t system_get_can_clock()

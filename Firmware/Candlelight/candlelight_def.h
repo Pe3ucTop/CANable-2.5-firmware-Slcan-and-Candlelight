@@ -42,6 +42,7 @@ typedef enum // transferred as 8 bit
     ELM_ReqGetPinStatus,       // Receive: SETUP.wValue = ePinID, Send: ePinStatus in 2 data bytes
     ELM_ReqReadFlash,          // Read  user data from a segment in flash memory
     ELM_ReqWriteFlash,         // Write user data to   a segment in flash memory
+    ELM_ReqGetTimeSync,        // PROPOSAL: kTimeSync: TIM2 timestamp at the last USB SOF + USB frame number + current TIM2 timestamp
 } eUsbRequest;
 
 // These flags are used to enable/disable a mode with GS_ReqSetDeviceMode 
@@ -476,6 +477,22 @@ typedef struct
     // added in february 2026 update
     uint32_t BoardFlags;    // eBoardFlags
 } __packed __aligned(1) kBoardInfo;
+
+// -----------------------------------------
+
+// PROPOSAL (not part of the released protocol): ELM_ReqGetTimeSync
+// Allows the host to correlate its USB frame clock (SOF every 1 ms) with the device timestamp (1 us).
+// SofTimestamp = TIM2 (same time base as all packet timestamps) latched at the beginning of the USB interrupt of the last SOF.
+// SofFrame     = 11 bit USB frame number (0...2047) of that SOF.
+// NowTimestamp = TIM2 when the request was processed.
+// Flags bit 0  = SofTimestamp and SofFrame are valid (at least one SOF has been received).
+typedef struct
+{
+    uint32_t SofTimestamp;
+    uint32_t NowTimestamp;
+    uint16_t SofFrame;
+    uint16_t Flags;
+} __packed __aligned(1) kTimeSync;
 
 // -----------------------------------------
 

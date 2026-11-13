@@ -73,9 +73,19 @@ void SysTick_Handler()
 
 // ---------------------------------------------------------------------
 
+// Latch TIM2 (1 us) and the USB frame number at each Start Of Frame (every 1 ms).
+// This is done at the very beginning of the interrupt, before HAL_PCD_IRQHandler() has processed other USB events.
+static inline void usb_latch_sof()
+{
+    uint32_t tim2 = TIM2->CNT;
+    if (PCD_Handle.Instance->ISTR & USB_ISTR_SOF)
+        system_sof_latch(tim2, PCD_Handle.Instance->FNR & USB_FNR_FN);
+}
+
 // Handle Low Priority USB interrupts for STM32G4xx (Control, Bulk, Interrupt, Reset, Suspend, Wakeup, SOF)
 void USB_LP_IRQHandler()
 {
+    usb_latch_sof();
     HAL_PCD_IRQHandler(&PCD_Handle);
 }
 
@@ -88,34 +98,23 @@ void USB_HP_IRQHandler()
 // Handle all USB interrupts for STM32G0xx
 void USB_UCPD1_2_IRQHandler()
 {
+    usb_latch_sof();
     HAL_PCD_IRQHandler(&PCD_Handle);
 }
 
 // ---------------------------------------------------------------------
 
-// Handle TIM3 update interrupt (wrap around of the 16 bit timestamp counter) for STM32G4xx
-void TIM3_IRQHandler(void)
-{
-    system_timestamp_wrap_irq();
-}
-
-// Handle TIM3 update interrupt (wrap around of the 16 bit timestamp counter) for STM32G0xx
-void TIM3_TIM4_IRQHandler(void)
-{
-    system_timestamp_wrap_irq();
-}
-
 // Handle FDCAN interrupts for STM32G4xx
 void FDCAN1_IT0_IRQHandler(void)
 {
-    // The timestamp wrap around is counted in TIM3_IRQHandler(). This FDCAN interrupt is currently not enabled.
+    // This calls HAL_FDCAN_TimestampWraparoundCallback(). This FDCAN interrupt is currently not enabled.
     HAL_FDCAN_IRQHandler(can_get_handle(0));
 }
 
 // Handle FDCAN interrupts for STM32G0xx
 void TIM16_FDCAN_IT0_IRQHandler(void)
 {
-    // The timestamp wrap around is counted in TIM3_TIM4_IRQHandler(). This FDCAN interrupt is currently not enabled.
+    // This calls HAL_FDCAN_TimestampWraparoundCallback(). This FDCAN interrupt is currently not enabled.
     HAL_FDCAN_IRQHandler(can_get_handle(0));
 }
 

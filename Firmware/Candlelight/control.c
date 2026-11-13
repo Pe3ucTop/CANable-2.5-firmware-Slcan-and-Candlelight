@@ -166,6 +166,7 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
         case GS_ReqGetTimestamp:
         case ELM_ReqSetPinStatus:
         case ELM_ReqGetBoardInfo:
+        case ELM_ReqGetTimeSync:
             // if the channel is valid, use it for flashing the correct LED, otherwise fix it.
             channel = MIN(req->wValue, CHANNEL_COUNT - 1);
             break;
@@ -251,6 +252,7 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
         uint16_t    value16;
         uint32_t    value32;
         kErrorState err_state = {0};
+        kTimeSync   time_sync = {0};
         void*       src;
         uint16_t    len;
 
@@ -313,6 +315,19 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
                 src = &ELM_BoardInfo;
                 len = sizeof(kBoardInfo);
                 break;
+            case ELM_ReqGetTimeSync: // PROPOSAL
+            {
+                uint32_t sof_ts, now_ts;
+                uint16_t sof_fn;
+                bool     valid = system_get_sof_time(&sof_ts, &sof_fn, &now_ts);
+                time_sync.SofTimestamp = sof_ts;
+                time_sync.NowTimestamp = now_ts;
+                time_sync.SofFrame     = sof_fn;
+                time_sync.Flags        = valid ? 1 : 0; // bit 0: SOF values valid
+                src = &time_sync;
+                len = sizeof(kTimeSync);
+                break;
+            }
             case ELM_ReqGetPinStatus:
                 // ePinID must be transmitted in wValue
                 // Normally wValue transmits the channel index, but processor pins do not depend on channels.

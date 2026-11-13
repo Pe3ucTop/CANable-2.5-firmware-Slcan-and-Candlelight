@@ -190,7 +190,7 @@ eFeedback can_open(uint8_t channel, uint32_t mode)
 
     // The FDCAN peripheral captures a 16 bit timestamp in each Rx packet and Tx event.
     // The timestamp is taken from Timer 3 (see system.c) which wraps around every 65.536 ms.
-    // The wrap around is counted by the TIM3 interrupt and the 16 bit value is extended to 32 bit in system_extend_timestamp().
+    // The overflows of TIM3 are counted by the chained timer TIM4 (no interrupt). The 16 bit value is extended to 32 bit in system_extend_timestamp().
     if (HAL_FDCAN_ConfigTimestampCounter(&inst->handle, FDCAN_TIMESTAMP_PRESC_1)  != HAL_OK || // use no prescaler
         HAL_FDCAN_EnableTimestampCounter(&inst->handle, FDCAN_TIMESTAMP_EXTERNAL) != HAL_OK)   // use timer TIM3 (see system.c)
         return FBK_ErrorFromHAL; // error detail in inst->handle.ErrorCode

@@ -43,8 +43,9 @@ uint32_t      system_get_can_clock();
 eMcuSerie     system_get_mcu_serie();
 uint32_t      system_get_timestamp();
 uint32_t      system_extend_timestamp(uint32_t captured_16bit);
-void          system_timestamp_wrap_irq();
 void          system_reset_timestamps();
+void          system_sof_latch(uint32_t tim2_cnt, uint16_t frame);
+bool          system_get_sof_time(uint32_t* sof_timestamp, uint16_t* frame, uint32_t* now);
 uint32_t      system_get_flash_addr(uint32_t segment);
 eFeedback     system_write_flash(uint32_t segment, uint8_t* buffer, uint16_t data_len);
 
