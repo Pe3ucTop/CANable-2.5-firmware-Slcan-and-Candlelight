@@ -687,6 +687,9 @@ void can_print_info(uint8_t channel)
     }
     control_send_debug_mesg(channel, buf);
 
+    // Result of the timer self test (TIM2 -> TIM3 -> TIM4 internal trigger connections)
+    control_send_debug_mesg(channel, (char*)system_get_timestamp_mode());
+
     // ------------------- Debugging --------------------
     // Optional additional information: pin BOOT0 and TDC offset
 

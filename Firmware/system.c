@@ -286,6 +286,16 @@ bool system_init_timestamp()
     return true; // On error: chain_ok == false --> system_get_timestamp() and the 32 bit extension use TIM2 only.
 }
 
+// Result of the self test in system_init_timestamp() for the debug output (hardware test of the ITR connections)
+const char* system_get_timestamp_mode()
+{
+    if (chain_ok)
+        return "Timestamp: TIM3 + TIM4 chain, TIM2 synchronized";
+    if (trigger_start)
+        return "Timestamp: TIM2 only (chain TIM3 -> TIM4 failed)";
+    return "Timestamp: TIM2 only (TIM3 not started by TIM2, chain failed)";
+}
+
 // Reset all timestamps to zero. TIM2, TIM3 and TIM4 are restarted synchronously.
 void system_reset_timestamps()
 {

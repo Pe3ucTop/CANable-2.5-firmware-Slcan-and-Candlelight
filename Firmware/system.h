@@ -43,6 +43,7 @@ uint32_t      system_get_can_clock();
 eMcuSerie     system_get_mcu_serie();
 uint32_t      system_get_timestamp();
 uint32_t      system_extend_timestamp(uint32_t captured_16bit);
+const char*   system_get_timestamp_mode();
 void          system_reset_timestamps();
 void          system_sof_latch(uint32_t tim2_cnt, uint16_t frame);
 bool          system_get_sof_time(uint32_t* sof_timestamp, uint16_t* frame, uint32_t* now);
