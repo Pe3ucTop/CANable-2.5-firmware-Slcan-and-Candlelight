@@ -401,6 +401,9 @@ uint8_t USB_IRQ_Init(uint8_t cfgidx)
         buf_class* inst = buf_get_instance(C);
         inst->TxBusy   = false;
         inst->RxPaused = false;
+        inst->OutHead  = 0;
+        inst->out[0].state = OUT_Armed;
+        inst->out[1].state = OUT_Free;
 
         // fill reverse lookup table: endpoint --> channel
         EpToChannel[EndpointsIN [C] & 0xF] = C; // 0x81 --> 0, 0x83 --> 1, 0x85 --> 2
@@ -409,8 +412,8 @@ uint8_t USB_IRQ_Init(uint8_t cfgidx)
         USBD_LL_OpenEP(EndpointsIN [C], USBD_EP_TYPE_BULK, EP_DATA_PACKET_SIZE);
         USBD_LL_OpenEP(EndpointsOUT[C], USBD_EP_TYPE_BULK, EP_DATA_PACKET_SIZE);
 
-        // pass the buffer from_host_buf to the HAL to store USB OUT data
-        USBD_StatusTypeDef status = USBD_LL_PrepareReceive(EndpointsOUT[C], inst->from_host_buf, sizeof(inst->from_host_buf));
+        // pass the first buffer from_host_buf to the HAL to store USB OUT data
+        USBD_StatusTypeDef status = USBD_LL_PrepareReceive(EndpointsOUT[C], inst->from_host_buf[0], MAX_BLOB_SIZE);
         if (status != USBD_OK)
             return status;
     }
@@ -542,6 +545,39 @@ void ResetDfuStatus()
     DFU_Status.StringIdx = 0xFF;             // invalid value -> no string or feedback code available
 }
 
+// private: called with interrupts disabled
+// Pass a free receive buffer to the HAL if none is armed. NAK the host while frames are pending, otherwise accept data.
+static void ArmOutEndpoint(uint8_t ep_channel, bool pending)
+{
+    buf_class* usb_buf = buf_get_instance(ep_channel);
+    uint8_t    epnum   = EndpointsOUT[ep_channel];
+
+    if (usb_buf->out[0].state != OUT_Armed && usb_buf->out[1].state != OUT_Armed)
+    {
+        // Both buffers pending: nothing can be armed. The endpoint is NAK since the first buffer became pending,
+        // and the one packet that was still in the double buffered PMA has been received into the second buffer.
+        int k = (usb_buf->out[0].state == OUT_Free) ? 0 : (usb_buf->out[1].state == OUT_Free) ? 1 : -1;
+        if (k < 0)
+            return;
+
+        usb_buf->out[k].state = OUT_Armed;
+        USBD_LL_PrepareReceive(epnum, usb_buf->from_host_buf[k], MAX_BLOB_SIZE); // sets the endpoint to VALID
+        if (pending || usb_buf->RxPaused)
+            USBD_LL_SetOutReady(epnum, false);
+    }
+
+    if (pending)
+    {
+        usb_buf->RxPaused = true;
+        USBD_LL_SetOutReady(epnum, false);
+    }
+    else if (usb_buf->RxPaused)
+    {
+        usb_buf->RxPaused = false;
+        USBD_LL_SetOutReady(epnum, true);
+    }
+}
+
 // interrupt callback
 // host data has arrived on the USB OUT endpoint (0x02, 0x04, 0x06)
 uint8_t USB_IRQ_DataOut(uint8_t epnum)
@@ -549,39 +585,46 @@ uint8_t USB_IRQ_DataOut(uint8_t epnum)
     uint8_t ep_channel = EpToChannel[epnum & 0xF]; // epnum = 0x02 --> channel 0, 0x04 --> 1, 0x06 --> 2
     buf_class* usb_buf = buf_get_instance(ep_channel);
 
-    // Legacy routes all traffic though interface 0
-    uint8_t channel = GLB_ProtoElmue ? ep_channel : 0;
-
-    buf_store_can_frame_blob(channel, usb_buf->from_host_buf);
-
-    // pass the buffer from_host_buf to the HAL for the next frame to receive
-    USBD_LL_PrepareReceive(epnum, usb_buf->from_host_buf, sizeof(usb_buf->from_host_buf));
-
-    // Back-pressure (taken from the Candelabra fork):
-    // The legacy firmware accepted every frame from the host and silently dropped it when the CAN Tx FIFO was full.
-    // Instead, NAK the host until buf_process() has sent frames to CAN bus and USBD_ResumeOutTransfer() accepts data again.
-    if (!buf_can_accept_from_host(ep_channel))
+    system_disable_irq();
+    int k = (usb_buf->out[0].state == OUT_Armed) ? 0 : 1; // the buffer that has received the transfer
+    if (usb_buf->out[k].state == OUT_Armed)
     {
-        usb_buf->RxPaused = true;
-        USBD_LL_SetOutReady(epnum, false);
+        usb_buf->out[k].state   = OUT_Pending;
+        usb_buf->out[k].started = false;
+        usb_buf->out[k].length  = (uint16_t)USBD_LL_GetRxDataSize(epnum);
+
+        // If the other buffer still has pending frames, they must be stored first
+        if (usb_buf->out[1 - k].state != OUT_Pending)
+            usb_buf->OutHead = k;
     }
+    system_enable_irq();
+
+    // Store as many frames as fit into the Tx ring.
+    // Back-pressure: The legacy firmware accepted every frame from the host and silently dropped it when the CAN Tx FIFO was full.
+    // A blob that did not fit completely was rejected (APP_CanTxOverflow) and the host had to send it again.
+    // Now the frames that do not fit stay in the receive buffer and the host gets NAK until the main loop
+    // has stored them (USBD_ResumeOutTransfer()). Reception continues into the second buffer (double buffered endpoint).
+    bool pending = !buf_out_drain(ep_channel);
+
+    system_disable_irq();
+    ArmOutEndpoint(ep_channel, pending);
+    system_enable_irq();
     return USBD_OK; // ignored
 }
 
 // Called from the main loop
-// Accept USB OUT data from the host again after USB_IRQ_DataOut() has set the endpoint to NAK.
+// Store the frames that are pending in the receive buffers and accept USB OUT data from the host again.
 void USBD_ResumeOutTransfer(uint8_t channel)
 {
     buf_class* usb_buf = buf_get_instance(channel);
     if (!usb_buf->RxPaused)
         return;
 
+    bool pending = !buf_out_drain(channel);
+
     system_disable_irq();
-    if (usb_buf->RxPaused && buf_can_accept_from_host(channel))
-    {
-        usb_buf->RxPaused = false;
-        USBD_LL_SetOutReady(EndpointsOUT[channel], true);
-    }
+    if (usb_buf->RxPaused)
+        ArmOutEndpoint(channel, pending);
     system_enable_irq();
 }
 

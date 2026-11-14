@@ -36,9 +36,10 @@ buf_class  buf_inst[CHANNEL_COUNT] = {0};
 // ----- private enums
 typedef enum
 {
-    FIFO_ReadNext, // read the current Fifo element and advance to the next
-    FIFO_Peek,     // only read the current Fifo element
-} eFifoRead;
+    STORE_OK,      // the frame has been stored in the Tx ring
+    STORE_Invalid, // the frame is invalid and has been dropped (error has been reported)
+    STORE_Full,    // the Tx ring is full: try again later
+} eStore;
 
 // ----- private ring buffer (USB IN)
 typedef enum
@@ -56,15 +57,18 @@ uint32_t  ring_take   (kRing* r, eRingMode mode, uint8_t** out);
 bool      buf_put_copy(buf_class* usb_buf, const void* msg, uint32_t size);
 bool      buf_put_rx  (uint8_t channel, uint32_t can_id, uint8_t flags, uint8_t dlc, uint32_t timestamp, const volatile uint8_t* data, uint32_t echo_id);
 
-// ----- private FIFO
-void  FifoReset(kFifo* Fifo, void* Ptr,  int Size, int Capacity);
-bool  FifoWrite(kFifo* Fifo, void* Data, int Size);
-bool  FifoRead (kFifo* Fifo, void* Data, int Size, eFifoRead  e_Read);
+// ----- private Tx ring
+void       txr_reset (kTxRing* t);
+bool       txr_write (kTxRing* t, uint32_t id, uint8_t flags, uint8_t dlc, uint8_t marker, const uint8_t* data);
+kTxRecord* txr_peek  (kTxRing* t);
+void       txr_pop   (kTxRing* t, uint32_t epoch);
+void       txr_make_header(uint8_t channel, const kTxRecord* rec, FDCAN_TxHeaderTypeDef* tx_header);
 // ----- private Methods
 void       buf_process_host (uint8_t channel, buf_class* usb_buf);
 void       buf_process_can  (uint8_t channel, buf_class* can_buf);
-bool       buf_store_can_frame (uint8_t channel, uint8_t* can_frame);
+eStore     buf_store_can_frame (uint8_t channel, uint8_t* can_frame);
 void       buf_send_fake_echo  (uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t* tx_data);
+void       buf_send_fake_echo_rec(uint8_t channel, kTxRecord* rec);
 void       buf_store_rx_packet_echo(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header, uint8_t *rx_data, uint32_t fake_echo);
 buf_class* buf_get_inst_for_usb(uint8_t channel);
 
@@ -89,17 +93,26 @@ void buf_clear_fifos(uint8_t channel, bool clear_can, bool clear_host)
     // and all further sending fails with "No buffer space available".
     // --> send the (fake) echo for each packet that is discarded.
     // When opening / closing the adapter the host resets its Tx slots itself --> no echo.
-    // The Fifo is emptied by reading, not by FifoReset(), so a packet that the USB interrupt stores meanwhile is not lost without echo.
+    // The ring is emptied by reading, not by txr_reset(), so a packet that the USB interrupt stores meanwhile is not lost without echo.
     if (clear_can && !GLB_ProtoElmue && can_is_open(channel))
     {
-        kCanFrameObject k_CanFrame;
-        while (FifoRead(&inst->can_fifo, &k_CanFrame, sizeof(k_CanFrame), FIFO_ReadNext))
+        kTxRecord* rec;
+        uint32_t   epoch = inst->tx_ring.epoch;
+        while ((rec = txr_peek(&inst->tx_ring)) != NULL)
         {
-            buf_send_fake_echo(channel, &k_CanFrame.header, k_CanFrame.data);
+            buf_send_fake_echo_rec(channel, rec);
+            txr_pop(&inst->tx_ring, epoch);
         }
     }
     else if (clear_can)
-        FifoReset(&inst->can_fifo,  inst->can_buffer,  sizeof(kCanFrameObject), CAN_QUEUE_SIZE);
+    {
+        txr_reset(&inst->tx_ring);
+
+        // Discard the frames from the host that are still waiting in the USB receive buffers.
+        // Legacy routes all channels through interface 0 --> only if no channel is open anymore.
+        if (GLB_ProtoElmue || !can_is_any_open())
+            buf_out_discard(GLB_ProtoElmue ? channel : 0);
+    }
         
     if (clear_host)
     {
@@ -126,13 +139,13 @@ void buf_process(uint8_t channel, uint32_t tick_now)
     buf_process_can (channel, can_buf);
     buf_process_host(channel, usb_buf);
 
-    // A frame has been sent to CAN bus --> accept frames from the host again
+    // A frame has been sent to CAN bus --> store pending frames from the host and accept new frames again
     USBD_ResumeOutTransfer(channel);
 
     // The APP_xxx errors are deleted after sending them to the host.
     // They must be refreshed here, so the Rx + Tx LED stay ON permanently and show that there is a problem.
-    // A full can_fifo is not an error: the USB OUT endpoint NAKs the host until there is space again (back-pressure).
-    // APP_CanTxOverflow is only reported when a frame really had to be dropped (buf_store_tx_packet, blobs).
+    // A full Tx ring is not an error: the USB OUT endpoint NAKs the host until there is space again (back-pressure).
+    // APP_CanTxOverflow is only reported when a frame really had to be dropped (buf_store_tx_packet() from the CAN bridge).
     if (usb_buf->ring.full) error_assert(channel, APP_UsbInOverflow, false);
 }
 
@@ -175,14 +188,16 @@ void buf_process_host(uint8_t channel, buf_class* usb_buf)
 }
 
 // called from the main loop
-// send a host packet to CAN bus if can_buffer has data
+// send a host packet to CAN bus if the Tx ring has data
 void buf_process_can(uint8_t channel, buf_class* can_buf)
 {
     if (!can_is_tx_fifo_free(channel))
         return; // all 3 CAN Tx FIFO's are full
     
-    kCanFrameObject k_CanFrame;
-    if (!FifoRead(&can_buf->can_fifo, &k_CanFrame, sizeof(k_CanFrame), FIFO_ReadNext))
+    // The record stays in the ring until it has been copied into the FDCAN message RAM (nothing is copied before)
+    uint32_t   epoch = can_buf->tx_ring.epoch;
+    kTxRecord* rec   = txr_peek(&can_buf->tx_ring);
+    if (!rec)
         return; // nothing to be sent
 
     // ------------------------------
@@ -194,11 +209,20 @@ void buf_process_can(uint8_t channel, buf_class* can_buf)
 
         // Legacy: the host must get an echo also for a dropped packet, otherwise its Tx slot stays blocked (see buf_clear_fifos())
         if (!GLB_ProtoElmue)
-            buf_send_fake_echo(channel, &k_CanFrame.header, k_CanFrame.data);
+            buf_send_fake_echo_rec(channel, rec);
+
+        txr_pop(&can_buf->tx_ring, epoch);
         return; // do not send the message
     }
 
-    can_send_packet(channel, &k_CanFrame.header, k_CanFrame.data);
+    // The HAL reads the data in 32 bit words: the record data is 4 byte aligned and padded to a multiple of 4.
+    // Remote frames have no data bytes in the record, but the HAL copies DataLength bytes anyway.
+    static const uint32_t zero_data[16] = {0};
+    uint8_t* tx_data = (rec->flags & TXR_Remote) ? (uint8_t*)zero_data : (uint8_t*)(rec + 1);
+
+    FDCAN_TxHeaderTypeDef tx_header;
+    txr_make_header(channel, rec, &tx_header);
+    can_send_packet(channel, &tx_header, tx_data);
     // At this point the Tx packet is in the CAN Tx FIFO, but it has not yet been transmitted to CAN bus.
 
     if (GLB_ProtoElmue) // new ElmüSoft protocol
@@ -218,13 +242,15 @@ void buf_process_can(uint8_t channel, buf_class* can_buf)
         // If Linux cangen does not receive this fake echo, it stops sending after 10 USB OUT transfers
         // and throws a not understandable and misleading error message: "No buffer space available".
         
-        buf_send_fake_echo(channel, &k_CanFrame.header, k_CanFrame.data);
+        buf_send_fake_echo(channel, &tx_header, tx_data);
     }
+
+    txr_pop(&can_buf->tx_ring, epoch);
 }
 
 // private function, legacy protocol only
 // Send an exact copy of the Tx packet back to the host as echo, with the echo_id the host has put into the Tx packet.
-// tx_data must be a 64 byte buffer.
+// tx_data must contain the data bytes of DataLength.
 void buf_send_fake_echo(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t* tx_data)
 {
     FDCAN_RxHeaderTypeDef rx_header;
@@ -240,60 +266,148 @@ void buf_send_fake_echo(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8
     buf_store_rx_packet_echo(channel, &rx_header, tx_data, tx_header->MessageMarker);
 }
 
-// public function
-// Called from USB_DataOut() in usb_class.c in an interrupt
-// Handle Tx blobs from the host
-void buf_store_can_frame_blob(uint8_t channel, uint8_t* can_frame)
+// private function, legacy protocol only
+// Send the fake echo for a frame in the Tx ring that is discarded.
+void buf_send_fake_echo_rec(uint8_t channel, kTxRecord* rec)
 {
-    kBlob* blob = (kBlob*)can_frame;
-    if (GLB_ProtoElmue && blob->msg_type == MSG_TxBlob)
+    static const uint32_t zero_data[16] = {0};
+    FDCAN_TxHeaderTypeDef tx_header;
+    txr_make_header(channel, rec, &tx_header);
+    buf_send_fake_echo(channel, &tx_header, (rec->flags & TXR_Remote) ? (uint8_t*)zero_data : (uint8_t*)(rec + 1));
+}
+
+// private function
+// Store the next frame of receive buffer k in the Tx ring.
+// Called with interrupts disabled, from USB_IRQ_DataOut() and from the main loop.
+// Returns false if the Tx ring is full.
+static bool buf_out_step(uint8_t ep_channel, buf_class* usb_buf, int k)
+{
+    kOutBuf* out = &usb_buf->out[k];
+    uint8_t* buf = usb_buf->from_host_buf[k];
+
+    // Legacy routes all traffic though interface 0, the channel is in each frame
+    uint8_t channel = GLB_ProtoElmue ? ep_channel : 0;
+
+    if (!out->started)
     {
-        kFifo* can_fifo = &buf_inst[channel].can_fifo;
-        if (can_fifo->Count + blob->frame_count > can_fifo->MaxCount)
-        {
-            // If the host has sent more packets than fit into the FIFO -> reject them all.
-            // The host must send the entire blob again after a short delay.
-            error_assert(channel, APP_CanTxOverflow, true); // both LED ON
-            return; 
-        }
-        
-        int offset = sizeof(kBlob);
-        for (uint8_t i=0; i<blob->frame_count; i++)
-        {
-            kTxFrameElmue* tx_frame = (kTxFrameElmue*)(can_frame + offset);
-            if (offset + tx_frame->header.size > MAX_BLOB_SIZE)
-            {
-                error_assert(channel, APP_CanTxOverflow, true); // both LED ON
-                return; // host has sent an invalid blob
-            }
+        out->started = true;
+        out->offset  = 0;
+        out->remain  = out->length > 0 ? 1 : 0; // a zero length transfer contains nothing
 
-            if (!buf_store_can_frame(channel, can_frame + offset))
-                return; // invalid frame or buffer overflow
-
-            offset += tx_frame->header.size;
+        kBlob* blob = (kBlob*)buf;
+        if (GLB_ProtoElmue && out->length >= sizeof(kBlob) && blob->msg_type == MSG_TxBlob)
+        {
+            out->offset = sizeof(kBlob);
+            out->remain = blob->frame_count;
         }
-        return;
+    }
+    if (out->remain == 0)
+        return true;
+
+    uint8_t* frame = buf + out->offset;
+    uint32_t size  = 0;
+    if (GLB_ProtoElmue)
+    {
+        // Elmue: each frame starts with kHeader. It must be completely inside the received data.
+        size = (out->offset + sizeof(kHeader) <= out->length) ? ((kHeader*)frame)->size : 0;
+        if (size < sizeof(kHeader) || out->offset + size > out->length)
+        {
+            error_assert(channel, APP_CanTxFail, true); // both LED ON
+            out->remain = 0;
+            return true; // host has sent an invalid blob --> discard the rest
+        }
     }
 
-    buf_store_can_frame(channel, can_frame);
+    switch (buf_store_can_frame(channel, frame))
+    {
+        case STORE_Full:
+            return false; // try again later. The frame is not lost.
+        case STORE_Invalid:
+            out->remain = 0; // invalid frame --> discard the rest of the blob (as before)
+            return true;
+        default:
+            out->offset += size;
+            out->remain --;
+            return true;
+    }
+}
+
+// public function
+// Store the pending frames from the USB receive buffers of this endpoint in the Tx ring, as many as fit, in the order of reception.
+// Called from USB_IRQ_DataOut() and from the main loop (USBD_ResumeOutTransfer()).
+// Returns true if no frames are pending anymore.
+// The interrupts are disabled only while one frame is stored, so the USB interrupt is never blocked longer than a few microseconds.
+bool buf_out_drain(uint8_t ep_channel)
+{
+    buf_class* usb_buf = &buf_inst[ep_channel];
+    while (true)
+    {
+        system_disable_irq();
+        int  k    = usb_buf->OutHead;
+        bool done = true;
+        if (usb_buf->out[k].state != OUT_Pending)
+        {
+            k = 1 - k; // the head buffer is not pending --> the other one may be
+            if (usb_buf->out[k].state == OUT_Pending)
+                usb_buf->OutHead = k;
+        }
+
+        if (usb_buf->out[k].state == OUT_Pending)
+        {
+            if (!buf_out_step(ep_channel, usb_buf, k))
+            {
+                system_enable_irq();
+                return false; // Tx ring is full
+            }
+
+            if (usb_buf->out[k].remain == 0)
+            {
+                usb_buf->out[k].state = OUT_Free; // all frames of this buffer are stored
+                usb_buf->OutHead = 1 - k;         // continue with the other buffer
+            }
+            done = false; // loop again
+        }
+        system_enable_irq();
+
+        if (done)
+            return true;
+    }
+}
+
+// public function
+// Discard the pending frames in the USB receive buffers of this endpoint (channel closed).
+// Called from the USB interrupt (can_open() / can_close()) or with interrupts enabled from the main loop.
+void buf_out_discard(uint8_t ep_channel)
+{
+    buf_class* usb_buf = &buf_inst[ep_channel];
+    system_disable_irq();
+    for (int k=0; k<2; k++)
+    {
+        if (usb_buf->out[k].state == OUT_Pending)
+            usb_buf->out[k].state = OUT_Free;
+    }
+    system_enable_irq();
+    // USBD_ResumeOutTransfer() arms a free buffer and accepts data from the host again
 }
 
 // private function
 // Enqueue a Tx frame (kTxFrameElmue or kHostFrameLegacy) received from USB
-bool buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
+// Called with interrupts disabled. The frame may be stored again later if STORE_Full is returned.
+eStore buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
 {
     uint32_t can_id;
     uint8_t  flags;
     uint8_t  can_dlc = 0;
     uint8_t  marker  = 0;
     uint8_t* frame_data;
+    bool     can_id_rtr;
     if (GLB_ProtoElmue) // new ElmüSoft protocol
     {
         kTxFrameElmue *tx_frame = (kTxFrameElmue*)can_frame;
         if (tx_frame->header.msg_type != MSG_TxFrame)
         {
             error_assert(channel, APP_CanTxFail, true); // both LED ON
-            return false; // host has sent an invalid frame
+            return STORE_Invalid; // host has sent an invalid frame
         }
 
         can_id     = tx_frame->can_id;
@@ -305,7 +419,7 @@ bool buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
         if (byte_count < 0 || byte_count > 64)
         {
             error_assert(channel, APP_CanTxFail, true); // both LED ON
-            return false; // host has sent an invalid frame size
+            return STORE_Invalid; // host has sent an invalid frame size
         }
 
         // Remote frames never send data bytes. The host can write the DLC value into the first data byte, otherwise DLC = 0 is sent.
@@ -327,7 +441,7 @@ bool buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
         {
             // report on the first channel, the invalid channel must not be used as array index
             error_assert(0, APP_CanTxFail, true); // both LED ON
-            return false; // host has sent an invalid channel
+            return STORE_Invalid; // host has sent an invalid channel
         }
         channel = tx_frame->channel;
 
@@ -341,30 +455,23 @@ bool buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
         if (can_dlc > 15)
         {
             error_assert(channel, APP_CanTxFail, true); // both LED ON
-            return false; // host has sent an invalid DLC (no echo: the header cannot be sent back as a valid packet)
+            return STORE_Invalid; // host has sent an invalid DLC (no echo: the header cannot be sent back as a valid packet)
         }
     }
 
     // ------------------------------
 
-    FDCAN_TxHeaderTypeDef tx_header;
-    tx_header.TxFrameType         = FDCAN_DATA_FRAME;
-    tx_header.FDFormat            = FDCAN_CLASSIC_CAN;
-    tx_header.IdType              = FDCAN_STANDARD_ID;
-    tx_header.BitRateSwitch       = FDCAN_BRS_OFF;
-    tx_header.TxEventFifoControl  = FDCAN_STORE_TX_EVENTS; // always! Tx Event flashes the Tx LED
-    tx_header.ErrorStateIndicator = can_is_passive(channel) ? FDCAN_ESI_PASSIVE : FDCAN_ESI_ACTIVE;
-    tx_header.MessageMarker       = marker;
-
+    can_id_rtr = (can_id & CAN_ID_RTR) != 0;
+    uint8_t rec_flags = 0;
     if (can_id & CAN_ID_29Bit)
     {
-         tx_header.IdType     = FDCAN_EXTENDED_ID;
-         tx_header.Identifier = can_id & CAN_MASK_29;
+         rec_flags |= TXR_Extended;
+         can_id &= CAN_MASK_29;
     }
-    else tx_header.Identifier = can_id & CAN_MASK_11;
+    else can_id &= CAN_MASK_11;
 
-    if (can_id & CAN_ID_RTR)
-        tx_header.TxFrameType = FDCAN_REMOTE_FRAME;
+    if (can_id_rtr)
+        rec_flags |= TXR_Remote;
 
     if (can_dlc > 8)
         flags |= FRM_FDF;
@@ -379,35 +486,43 @@ bool buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
             // Legacy: free the host's Tx slot (see buf_clear_fifos()). Sent as classic echo with max 8 bytes.
             if (!GLB_ProtoElmue)
             {
-                uint8_t echo_data[64] = {0};
-                memcpy(echo_data, frame_data, 8);
-                tx_header.DataLength = MIN(can_dlc, 8);
-                buf_send_fake_echo(channel, &tx_header, echo_data);
+                FDCAN_TxHeaderTypeDef tx_header = {0};
+                tx_header.Identifier    = can_id;
+                tx_header.IdType        = (rec_flags & TXR_Extended) ? FDCAN_EXTENDED_ID  : FDCAN_STANDARD_ID;
+                tx_header.TxFrameType   = (rec_flags & TXR_Remote)   ? FDCAN_REMOTE_FRAME : FDCAN_DATA_FRAME;
+                tx_header.FDFormat      = FDCAN_CLASSIC_CAN;
+                tx_header.BitRateSwitch = FDCAN_BRS_OFF;
+                tx_header.DataLength    = MIN(can_dlc, 8);
+                tx_header.MessageMarker = marker;
+                buf_send_fake_echo(channel, &tx_header, frame_data);
             }
-            return false;
+            return STORE_Invalid;
         }
 
-        tx_header.FDFormat = FDCAN_FD_CAN;
+        rec_flags |= TXR_FD;
 
         // This was totally wrong in the orginal code (fixed by Elmüsoft)
         if (flags & FRM_BRS) // BRS bit is set if recessive
-            tx_header.BitRateSwitch = FDCAN_BRS_ON;
+            rec_flags |= TXR_BRS;
     }
 
-    tx_header.DataLength = can_dlc;
+    // Remote frames never send data bytes --> nothing is stored
+    if (!txr_write(&buf_inst[channel].tx_ring, can_id, rec_flags, can_dlc, marker, frame_data))
+        return STORE_Full;
 
-    return buf_store_tx_packet(channel, &tx_header, frame_data);
+    return STORE_OK;
 }
 
-// Enqueue a packet for CAN bus.
+// Enqueue a packet for CAN bus (CAN bridge, main loop).
 bool buf_store_tx_packet(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t* tx_data)
 {
-    buf_class* can_buf = &buf_inst[channel];
-    
-    kCanFrameObject k_CanFrame;
-    memcpy(&k_CanFrame.header, tx_header, sizeof(k_CanFrame.header));
-    memcpy(&k_CanFrame.data,   tx_data,   sizeof(k_CanFrame.data));
-    if (FifoWrite(&can_buf->can_fifo, &k_CanFrame, sizeof(k_CanFrame)))
+    uint8_t flags = 0;
+    if (tx_header->IdType        == FDCAN_EXTENDED_ID)  flags |= TXR_Extended;
+    if (tx_header->TxFrameType   == FDCAN_REMOTE_FRAME) flags |= TXR_Remote;
+    if (tx_header->FDFormat      == FDCAN_FD_CAN)       flags |= TXR_FD;
+    if (tx_header->BitRateSwitch == FDCAN_BRS_ON)       flags |= TXR_BRS;
+
+    if (txr_write(&buf_inst[channel].tx_ring, tx_header->Identifier, flags, tx_header->DataLength, tx_header->MessageMarker, tx_data))
         return true;
 
     // in case of buffer overflow inform the host immediately, so the host stops sending more packets and displays an error to the user.
@@ -739,25 +854,6 @@ bool buf_store_host_packet(uint8_t channel, void* packet, int size)
     return buf_put_copy(buf_get_inst_for_usb(channel), packet, size); // overflow is reported in buf_process()
 }
 
-// Back-pressure: return true if the host may send the next USB OUT transfer on the endpoint of this channel.
-// Two free entries are required: one for the next frame and one for a frame that may already be in the
-// second PMA buffer of the double buffered OUT endpoint when it is set to NAK.
-// The legacy protocol routes the frames for all CAN channels through interface 0 --> all channels must have space.
-// A Tx blob that does not fit is still rejected as before (the host must send it again).
-bool buf_can_accept_from_host(uint8_t channel)
-{
-    for (int C=0; C<CHANNEL_COUNT; C++)
-    {
-        if (GLB_ProtoElmue && C != channel)
-            continue;
-
-        kFifo* can_fifo = &buf_inst[C].can_fifo;
-        if (can_fifo->Count + 2 > can_fifo->MaxCount)
-            return false;
-    }
-    return true;
-}
-
 // ---------------------------------------------
 
 buf_class* buf_get_instance(uint8_t channel)
@@ -1048,62 +1144,125 @@ bool buf_has_pending(buf_class* usb_buf)
     return usb_buf->ring.cm != usb_buf->ring.snd;
 }
 
-// ============================================ FIFO ===================================================
-// Fifo added by ElmüSoft
-// This Fifo replaces the extremely ugly and clumsy ringbuffer of the legacy firmware
+// ============================================ TX RING ================================================
+// Variable length records for Tx frames, see buffer.h.
+// Writers: USB OUT interrupt (and main loop for pending frames), main loop (CAN bridge). Reader: main loop (buf_process_can()).
+// A record is written completely with interrupts disabled (max 72 bytes). The reader uses the record in place:
+// it is only released by txr_pop() after it has been copied into the FDCAN message RAM.
 
-void FifoReset(kFifo* Fifo, void* Ptr, int Size, int Capacity)
-{
-    Fifo->Buffer   = (uint8_t*)Ptr;
-    Fifo->ElemSize = Size;
-    Fifo->MaxCount = Capacity;
-    Fifo->Count    = 0;    
-    Fifo->ReadIdx  = 0;
-    Fifo->IsFull   = false;
-    Fifo->IsEmpty  = true;
-}
-
-// e_Write == FIFO_Urgent --> insert a Tx error frame before the FIFO data to be reported immediately to the host.
-bool FifoWrite(kFifo* Fifo, void* Data, int Size)
+void txr_reset(kTxRing* t)
 {
     system_disable_irq();
-    
-    bool Success = !Fifo->IsFull && Size <= Fifo->ElemSize;
-    if (Success)
-    {
-        int WriteIdx = (Fifo->ReadIdx + Fifo->Count) % Fifo->MaxCount;
-        uint8_t* Pointer = Fifo->Buffer + WriteIdx * Fifo->ElemSize;
-        memcpy(Pointer, Data, Size);
-        Fifo->Count ++;
-        Fifo->IsFull  = Fifo->Count == Fifo->MaxCount;
-        Fifo->IsEmpty = false;
-    }
-    
+    t->rd    = 0;
+    t->wr    = 0;
+    t->used  = 0;
+    t->count = 0;
+    t->epoch ++;
     system_enable_irq();
-    return Success;
 }
 
-// e_Read == FIFO_Peek --> return the current read element without incrementing the read index
-bool FifoRead(kFifo* Fifo, void* Data, int Size, eFifoRead e_Read)
+// Store a frame. data must contain the data bytes of the DLC (nothing is read for remote frames).
+// returns false if the ring is full
+bool txr_write(kTxRing* t, uint32_t id, uint8_t flags, uint8_t dlc, uint8_t marker, const uint8_t* data)
+{
+    uint32_t count = (flags & TXR_Remote) ? 0 : (uint32_t)utils_dlc_to_byte_count(dlc & 0x0F);
+    uint32_t size  = sizeof(kTxRecord) + ((count + 3) & ~3u);
+
+    uint32_t primask = __get_PRIMASK(); // may be called with interrupts already disabled
+    __disable_irq();
+
+    uint32_t wr  = t->wr;
+    uint32_t pad = (wr + size > TX_RING_SIZE) ? TX_RING_SIZE - wr : 0; // unused tail in front of a wrap
+    if (t->used + pad + size > TX_RING_SIZE)
+    {
+        __set_PRIMASK(primask);
+        return false;
+    }
+
+    uint8_t* base = (uint8_t*)t->data;
+    if (pad)
+    {
+        ((kTxRecord*)(base + wr))->id = TXR_WRAP_ID; // pad is at least 4 bytes (wr is always < TX_RING_SIZE)
+        wr = 0;
+    }
+
+    kTxRecord* rec = (kTxRecord*)(base + wr);
+    rec->id     = id;
+    rec->flags  = flags;
+    rec->dlc    = dlc & 0x0F;
+    rec->marker = marker;
+    rec->size   = (uint8_t)size;
+    if (count)
+    {
+        // The last word is padded with zeros. The source may be unaligned.
+        ((uint32_t*)(rec + 1))[(count - 1) / 4] = 0;
+        memcpy(rec + 1, data, count);
+    }
+
+    wr += size;
+    if (wr >= TX_RING_SIZE) wr = 0;
+    t->wr     = wr;
+    t->used  += pad + size;
+    t->count ++;
+
+    __set_PRIMASK(primask);
+    return true;
+}
+
+// Get the oldest record without removing it. Main loop only. Returns NULL if empty.
+kTxRecord* txr_peek(kTxRing* t)
+{
+    if (t->count == 0)
+        return NULL;
+
+    system_disable_irq();
+    uint32_t   rd  = t->rd;
+    kTxRecord* rec = (kTxRecord*)((uint8_t*)t->data + rd);
+    if (rec->id == TXR_WRAP_ID) // skip the unused tail
+    {
+        t->used -= TX_RING_SIZE - rd;
+        t->rd    = 0;
+        rec = (kTxRecord*)t->data;
+    }
+    system_enable_irq();
+    return rec;
+}
+
+// Remove the record that txr_peek() has returned. Main loop only.
+// epoch must be read before txr_peek(): if the ring has been reset meanwhile (channel closed in the USB interrupt)
+// the record does not exist anymore and a new record at the same position must not be removed.
+void txr_pop(kTxRing* t, uint32_t epoch)
 {
     system_disable_irq();
-    
-    bool Success = !Fifo->IsEmpty && Size <= Fifo->ElemSize;
-    if (Success)
+    if (t->count > 0 && t->epoch == epoch)
     {
-        uint8_t* Pointer = Fifo->Buffer + Fifo->ReadIdx * Fifo->ElemSize;
-        memcpy(Data, Pointer, Size);
-        
-        if (e_Read == FIFO_ReadNext)
+        kTxRecord* rec = (kTxRecord*)((uint8_t*)t->data + t->rd);
+        uint32_t   rd  = t->rd + rec->size;
+        t->rd    = (rd >= TX_RING_SIZE) ? 0 : rd;
+        t->used -= rec->size;
+        t->count --;
+
+        // Empty: start again at offset 0, so the largest possible contiguous space is available.
+        if (t->count == 0)
         {
-            Fifo->ReadIdx = (Fifo->ReadIdx + 1) % Fifo->MaxCount;
-            Fifo->Count --;
-            Fifo->IsFull  = false;
-            Fifo->IsEmpty = Fifo->Count == 0;
+            t->rd   = 0;
+            t->wr   = 0;
+            t->used = 0;
         }
     }
-    
     system_enable_irq();
-    return Success;
 }
 
+// Build the HAL Tx header for a record.
+void txr_make_header(uint8_t channel, const kTxRecord* rec, FDCAN_TxHeaderTypeDef* tx_header)
+{
+    tx_header->Identifier          = rec->id;
+    tx_header->IdType              = (rec->flags & TXR_Extended) ? FDCAN_EXTENDED_ID  : FDCAN_STANDARD_ID;
+    tx_header->TxFrameType         = (rec->flags & TXR_Remote)   ? FDCAN_REMOTE_FRAME : FDCAN_DATA_FRAME;
+    tx_header->FDFormat            = (rec->flags & TXR_FD)       ? FDCAN_FD_CAN       : FDCAN_CLASSIC_CAN;
+    tx_header->BitRateSwitch       = (rec->flags & TXR_BRS)      ? FDCAN_BRS_ON       : FDCAN_BRS_OFF;
+    tx_header->DataLength          = rec->dlc;
+    tx_header->ErrorStateIndicator = can_is_passive(channel) ? FDCAN_ESI_PASSIVE : FDCAN_ESI_ACTIVE;
+    tx_header->TxEventFifoControl  = FDCAN_STORE_TX_EVENTS; // always! Tx Event flashes the Tx LED
+    tx_header->MessageMarker       = rec->marker;
+}
