@@ -13,6 +13,7 @@
 #include "dfu.h"
 #include "control.h"
 #include "usb_ioreq.h"
+#include "buffer.h"
 
 // ----- Globals
 extern eUserFlags     GLB_UserFlags[CHANNEL_COUNT];
@@ -107,6 +108,7 @@ void control_init()
     ELM_BoardInfo.McuDeviceID = (uint16_t)HAL_GetDEVID();
     strcpy(ELM_BoardInfo.McuName,   TARGET_MCU);   // "STM32G431"  (from makefile)
     strcpy(ELM_BoardInfo.BoardName, ADAPTER_NAME); // "Multiboard", "Openlight Labs",... (from makefile)
+    ELM_BoardInfo.TxQueueBytes = TX_RING_SIZE;
 
 #if HSE_VALUE > 0
     ELM_BoardInfo.BoardFlags |= BRD_Quartz_In_Use;

@@ -482,6 +482,13 @@ typedef struct
     char     BoardName[25]; // "Multiboard", "Openlight Labs",... from makefile
     // added in february 2026 update
     uint32_t BoardFlags;    // eBoardFlags
+    // PROPOSAL (added november 2026): size of the Tx queue (host --> CAN bus) of each channel in bytes.
+    // Each Tx frame occupies 8 bytes + the data bytes rounded up to a multiple of 4 (8...72 bytes).
+    // Example: 8192 bytes = 512 classic frames with 8 bytes or 113 CAN FD frames with 64 bytes.
+    // A host that limits the frames without echo to this size should keep 72 bytes reserve (wrap around in the ring).
+    // If the host sends more, the USB OUT endpoint NAKs until there is space again: nothing is lost.
+    // Older firmware does not send this field (the response is 4 bytes shorter): the host must assume 64 frames.
+    uint32_t TxQueueBytes;
 } __packed __aligned(1) kBoardInfo;
 
 // -----------------------------------------
