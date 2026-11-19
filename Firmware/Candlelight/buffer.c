@@ -68,7 +68,6 @@ void       buf_process_host (uint8_t channel, buf_class* usb_buf);
 void       buf_process_can  (uint8_t channel, buf_class* can_buf);
 eStore     buf_store_can_frame (uint8_t channel, uint8_t* can_frame);
 void       buf_send_fake_echo  (uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8_t* tx_data);
-void       buf_send_fake_echo_rec(uint8_t channel, kTxRecord* rec);
 void       buf_store_rx_packet_echo(uint8_t channel, FDCAN_RxHeaderTypeDef *rx_header, uint8_t *rx_data, uint32_t fake_echo);
 buf_class* buf_get_inst_for_usb(uint8_t channel);
 
@@ -87,24 +86,10 @@ void buf_clear_fifos(uint8_t channel, bool clear_can, bool clear_host)
 {
     buf_class* inst = &buf_inst[channel];
 
-    // Legacy protocol while the adapter is open (= Tx timeout in can_process()):
-    // The Linux gs_usb driver frees a Tx slot only when it receives the echo of the packet and it allows only 10 slots.
-    // Packets that are discarded without echo block these slots until the interface is closed,
-    // and all further sending fails with "No buffer space available".
-    // --> send the (fake) echo for each packet that is discarded.
-    // When opening / closing the adapter the host resets its Tx slots itself --> no echo.
-    // The ring is emptied by reading, not by txr_reset(), so a packet that the USB interrupt stores meanwhile is not lost without echo.
-    if (clear_can && !GLB_ProtoElmue && can_is_open(channel))
-    {
-        kTxRecord* rec;
-        uint32_t   epoch = inst->tx_ring.epoch;
-        while ((rec = txr_peek(&inst->tx_ring)) != NULL)
-        {
-            buf_send_fake_echo_rec(channel, rec);
-            txr_pop(&inst->tx_ring, epoch);
-        }
-    }
-    else if (clear_can)
+    // Legacy protocol: No fake echo is sent for the discarded packets (Tx timeout).
+    // The legacy fake echo only confirms that a packet has been stored, a discarded packet was never stored in the CAN Tx FIFO.
+    // The legacy Candlelight firmware behaves the same. The Tx timeout is reported to the host as error frame.
+    if (clear_can)
     {
         txr_reset(&inst->tx_ring);
 
@@ -207,10 +192,7 @@ void buf_process_can(uint8_t channel, buf_class* can_buf)
     {
         error_assert(channel, APP_CanTxFail, true); // both LED ON
 
-        // Legacy: the host must get an echo also for a dropped packet, otherwise its Tx slot stays blocked (see buf_clear_fifos())
-        if (!GLB_ProtoElmue)
-            buf_send_fake_echo_rec(channel, rec);
-
+        // Legacy: no fake echo (see buf_clear_fifos()). Bus Off is reported to the host as error frame.
         txr_pop(&can_buf->tx_ring, epoch);
         return; // do not send the message
     }
@@ -264,16 +246,6 @@ void buf_send_fake_echo(uint8_t channel, FDCAN_TxHeaderTypeDef* tx_header, uint8
     rx_header.RxTimestamp         = system_get_timestamp(); // 32 bit (the legacy fake echo has no hardware timestamp)
 
     buf_store_rx_packet_echo(channel, &rx_header, tx_data, tx_header->MessageMarker);
-}
-
-// private function, legacy protocol only
-// Send the fake echo for a frame in the Tx ring that is discarded.
-void buf_send_fake_echo_rec(uint8_t channel, kTxRecord* rec)
-{
-    static const uint32_t zero_data[16] = {0};
-    FDCAN_TxHeaderTypeDef tx_header;
-    txr_make_header(channel, rec, &tx_header);
-    buf_send_fake_echo(channel, &tx_header, (rec->flags & TXR_Remote) ? (uint8_t*)zero_data : (uint8_t*)(rec + 1));
 }
 
 // private function
@@ -423,6 +395,7 @@ eStore buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
         }
 
         // Remote frames never send data bytes. The host can write the DLC value into the first data byte, otherwise DLC = 0 is sent.
+        // Remote frames exist only in classic CAN (CAN FD has no RTR bit, the RRS bit is always dominant) --> the DLC is limited to 8.
         if (can_id & CAN_ID_RTR)
         {
             if (byte_count > 0)
@@ -483,19 +456,6 @@ eStore buf_store_can_frame(uint8_t channel, uint8_t* can_frame)
             // the host tries to send a CAN FD packet in classic mode (data baudrate has not been set)
             error_assert(channel, APP_CanTxFail, true); // both LED ON
 
-            // Legacy: free the host's Tx slot (see buf_clear_fifos()). Sent as classic echo with max 8 bytes.
-            if (!GLB_ProtoElmue)
-            {
-                FDCAN_TxHeaderTypeDef tx_header = {0};
-                tx_header.Identifier    = can_id;
-                tx_header.IdType        = (rec_flags & TXR_Extended) ? FDCAN_EXTENDED_ID  : FDCAN_STANDARD_ID;
-                tx_header.TxFrameType   = (rec_flags & TXR_Remote)   ? FDCAN_REMOTE_FRAME : FDCAN_DATA_FRAME;
-                tx_header.FDFormat      = FDCAN_CLASSIC_CAN;
-                tx_header.BitRateSwitch = FDCAN_BRS_OFF;
-                tx_header.DataLength    = MIN(can_dlc, 8);
-                tx_header.MessageMarker = marker;
-                buf_send_fake_echo(channel, &tx_header, frame_data);
-            }
             return STORE_Invalid;
         }
 
