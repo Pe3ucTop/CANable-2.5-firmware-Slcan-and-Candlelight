@@ -25,7 +25,7 @@ const char* build_info_get()
     int month = found ? (int)(found - months) / 3 + 1 : 0;
     int day   = (date[4] == ' ' ? 0 : date[4] - '0') * 10 + (date[5] - '0');
 
-    // FIRMWARE_VERSION_BCD = 0x261001 --> "26.10.01"
+    // FIRMWARE_VERSION_BCD = 0x261119 --> "26.11.19"
     int len = sprintf(info, "Firmware %02X.%02X.%02X, built %.4s-%02d-%02d %s",
                       (FIRMWARE_VERSION_BCD >> 16) & 0xFF, (FIRMWARE_VERSION_BCD >> 8) & 0xFF, FIRMWARE_VERSION_BCD & 0xFF,
                       date + 7, month, day, __TIME__);
