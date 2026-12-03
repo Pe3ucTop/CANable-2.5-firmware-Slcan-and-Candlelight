@@ -37,6 +37,7 @@ void      can_print_info(uint8_t channel);
 bool      can_apply_host_filters(can_class* inst);
 uint32_t  can_calc_bit_count_in_frame(can_class* inst, uint32_t DataLength, uint32_t FrameType, uint32_t IdType, uint32_t FDFormat, uint32_t BitRateSwitch);
 void      can_forward_bridge_packet(can_class* inst, FDCAN_RxHeaderTypeDef* rx_header, uint8_t* rx_data);
+void      can_restart_tx_timeout(can_class* inst, uint32_t tick_now);
 
 // Initialize CAN peripheral settings, but don't actually start the peripheral
 // called from the main loop
@@ -430,6 +431,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
         // for bus load calculation
         inst->bit_count_total += can_calc_bit_count_in_frame(inst, rx_header.DataLength, rx_header.RxFrameType, rx_header.IdType, rx_header.FDFormat, rx_header.BitRateSwitch);
 
+        can_restart_tx_timeout(inst, tick_now);
         led_flash_RX(channel); // flash 15 ms
     }
 
@@ -444,6 +446,7 @@ void can_process(uint8_t channel, uint32_t tick_now)
         // for bus load calculation
         inst->bit_count_total += can_calc_bit_count_in_frame(inst, rx_header.DataLength, rx_header.RxFrameType, rx_header.IdType, rx_header.FDFormat, rx_header.BitRateSwitch);
 
+        can_restart_tx_timeout(inst, tick_now);
         led_flash_RX(channel); // flash 15 ms
     }
 
@@ -1036,6 +1039,18 @@ eFeedback can_is_tx_allowed(uint8_t channel)
 bool can_is_tx_fifo_free(uint8_t channel)
 {
     return HAL_FDCAN_GetTxFifoFreeLevel(&can_inst[channel].handle) > 0;
+}
+
+// Called when a packet from another node has been received.
+// Other nodes are sending successfully. Own pending Tx packets are only waiting because they lose arbitration
+// on a busy bus. This is not a Tx timeout --> restart the timeout, so these packets are not aborted.
+// If own packets produce errors (e.g. no ACK) the node goes into Error Passive and the timeout stays active.
+// cur_status was read in the previous call of can_process().
+// Ported from PR #44 by linh97abc: https://github.com/Elmue/CANable-2.5-firmware-Slcan-and-Candlelight/pull/44 (commit 52ed6b9)
+void can_restart_tx_timeout(can_class* inst, uint32_t tick_now)
+{
+    if (inst->tx_pending > 0 && !inst->cur_status.ErrorPassive && !inst->cur_status.BusOff)
+        inst->last_tx_tick = tick_now;
 }
 
 // Return reference to CAN handle
