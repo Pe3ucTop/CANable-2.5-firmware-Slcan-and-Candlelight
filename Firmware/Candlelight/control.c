@@ -585,8 +585,11 @@ void control_report_errors(uint8_t channel, uint32_t tick_now)
 {
     if (!error_is_report_due(channel, tick_now))
         return;
-    
-    buf_store_error(channel);
+
+    if (!buf_store_error(channel))
+        return; // USB IN buffer full --> do not yet clear errors!
+
+    error_clear(channel);
 }
 
 void control_report_busload(uint8_t channel, uint8_t busload_percent)

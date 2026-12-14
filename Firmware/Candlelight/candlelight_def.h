@@ -277,18 +277,21 @@ typedef struct
 
 typedef enum // transferred as 32 bit 
 {
-    ERID_Tx_Timeout           = 0x0001,   // TX timeout
+    ERID_Tx_Timeout           = 0x0001,   // Tx timeout
     ERID_Arbitration_lost     = 0x0002,   // lost arbitration
-    // ---------- useless ------------
-    ERID_Controller_problem   = 0x0004,   // bus status has changed     in data[1]   (useless flag, information already in byte 1)
-    ERID_Protocol_violation   = 0x0008,   // protocol violations stored in data[2+3] (useless flag, information already in bytes 2,3)
-    ERID_Transceiver_error    = 0x0010,   // transceiver status  stored in data[4]   (useless flag, information already in byte 4)   
+
+    // ---- useless legacy flags -----
+    ERID_Controller_problem   = 0x0004,   // bus status has changed     in data[1]   (stupid useless flag, information already in byte 1)
+    ERID_Protocol_violation   = 0x0008,   // protocol violations stored in data[2+3] (stupid useless flag, information already in bytes 2,3)
+    ERID_Transceiver_error    = 0x0010,   // transceiver status  stored in data[4]   (stupid useless flag, information already in byte 4)   
+    ERID_TxRx_error_counter   = 0x0200,   // Tx / Rx error counter      in data[6+7] (stupid useless flag, information already in bytes 6,7)       
+
     // -------------------------------
-    ERID_No_ACK_received      = 0x0020,   // received no ACK on transmission
+    ERID_No_ACK_received      = 0x0020,   // no ACK received on transmission
     ERID_Bus_is_off           = 0x0040,   // bus off 
-    ERID_Bus_error            = 0x0080,   // bus error
-    ERID_Controller_restarted = 0x0100,   // controller restarted
-    ERID_CRC_Error            = 0x0200,   // added by ElmüSoft
+    ERID_Bus_error            = 0x0080,   // bus error, not used in legacy firmware
+    ERID_Controller_restarted = 0x0100,   // controller restarted, recovery from Bus Off
+    ERID_CRC_Error            = 0x0200,   // used only in ElmüSoft mode (same value as ERID_TxRx_error_counter)
 } eErrFlagsCanID;
 
 // Bus Status

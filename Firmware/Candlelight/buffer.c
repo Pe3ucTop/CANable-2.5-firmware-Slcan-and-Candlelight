@@ -131,7 +131,15 @@ void buf_process(uint8_t channel, uint32_t tick_now)
     // They must be refreshed here, so the Rx + Tx LED stay ON permanently and show that there is a problem.
     // A full Tx ring is not an error: the USB OUT endpoint NAKs the host until there is space again (back-pressure).
     // APP_CanTxOverflow is only reported when a frame really had to be dropped (buf_store_tx_packet() from the CAN bridge).
-    if (usb_buf->ring.full) error_assert(channel, APP_UsbInOverflow, false);
+    // The first overflow is reported immediately (CAN traffic is faster than USB transfer), then only refreshed.
+    // ring.full stays set until the ring is reset.
+    static bool usb_overflow_reported[CHANNEL_COUNT];
+    if (usb_buf->ring.full)
+    {
+        error_assert(channel, APP_UsbInOverflow, !usb_overflow_reported[channel]);
+        usb_overflow_reported[channel] = true;
+    }
+    else usb_overflow_reported[channel] = false;
 }
 
 // called from the main loop
@@ -696,7 +704,8 @@ void buf_store_tx_echo(uint8_t channel, FDCAN_TxEventFifoTypeDef* tx_event)
 }
 
 // append an error frame to the host_buffer
-void buf_store_error(uint8_t channel)
+// Returns false if the ring buffer is full (the frame has been dropped) --> the errors must not be cleared yet.
+bool buf_store_error(uint8_t channel)
 {
     uint32_t u32_Timestamp = system_get_timestamp();
     
@@ -730,8 +739,8 @@ void buf_store_error(uint8_t channel)
             if (state->rx_err_count > 0) frame_data[1] |= ER1_Rx_Errors_at_warning_level;
             break;
         default:
-            if (state->back_to_active) // the bus has returned from a previous Warning, Passive or Off state to Active
-                frame_data[1] |= ER1_Bus_is_back_active;
+            if (state->back_to_active) frame_data[1] |= ER1_Bus_is_back_active;    // Active again after Warning, Passive or Off state
+            if (state->ctrl_restarted) can_id        |= ERID_Controller_restarted; // controller restarted (recovered from Bus Off)
             break;
     }
 
@@ -739,9 +748,6 @@ void buf_store_error(uint8_t channel)
     {
         case FDCAN_PROTOCOL_ERROR_ACK:
             can_id |= ERID_No_ACK_received;
-            break;
-        case FDCAN_PROTOCOL_ERROR_CRC:
-            can_id |= ERID_CRC_Error;
             break;
         case FDCAN_PROTOCOL_ERROR_STUFF:
             frame_data[2] |= ER2_Bit_stuffing_error;
@@ -757,29 +763,18 @@ void buf_store_error(uint8_t channel)
             break;
     }
 
-    if (!GLB_ProtoElmue) // legacy mode
-    {
-        // The host uses the new protocol    --> all the app_flags are sent in byte 5
-        // The host uses the legacy protocol --> clone the flags to ID and Byte 1
-        // APP_CanRxFail and APP_CanTxFail cannot be sent as there is no legacy error flag available.
-        if (state->app_flags & APP_CanTxTimeout)  can_id        |= ERID_Tx_Timeout;
-        if (state->app_flags & APP_UsbInOverflow) frame_data[1] |= ER1_Rx_Buffer_Overflow;
-        if (state->app_flags & APP_CanTxOverflow) frame_data[1] |= ER1_Tx_Buffer_Overflow;
-
-        // These flags are useless, the information is already in the bytes 1 and 2,
-        // but for compatibility with legacy software they are also set.
-        if (frame_data[1] > 0) can_id |= ERID_Controller_problem;
-        if (frame_data[2] > 0) can_id |= ERID_Protocol_violation;
-    }
-
-    // Byte 5 was unused in legacy firmware. The new firmware transmits more error details here.
-    // The legacy firmware only supported ER1_Rx/Tx_Buffer_Overflow. The app_flags give more details.
-    frame_data[5] = state->app_flags;
 	frame_data[6] = state->tx_err_count;
 	frame_data[7] = state->rx_err_count;
 
     if (GLB_ProtoElmue) // new ElmüSoft protocol
     {
+        if (state->last_proto_err == FDCAN_PROTOCOL_ERROR_CRC)
+            can_id |= ERID_CRC_Error; // same flag 0x200 has different meaning in ElmüSoft / legacy mode
+
+        // Byte 5 is unused in legacy firmware. The new firmware transmits more error details here.
+        // The legacy firmware only supported ER1_Rx/Tx_Buffer_Overflow. The app_flags give more details.
+        frame_data[5] = state->app_flags;
+
         frame_elmue->header.size     = sizeof(kErrorElmue);
         frame_elmue->header.msg_type = MSG_Error;
         frame_elmue->err_id          = can_id; // the flag CAN_ID_Error is not needed as we have MSG_Error
@@ -790,18 +785,34 @@ void buf_store_error(uint8_t channel)
     }
     else // legacy Geschwister Schneider protocol
     {
+        // The host uses the new protocol    --> all the app_flags are sent in byte 5
+        // The host uses the legacy protocol --> clone the flags to ID and Byte 1
+        // APP_CanRxFail and APP_CanTxFail cannot be sent as there is no legacy error flag defined for these errors.
+        if (state->app_flags & APP_CanTxTimeout)  can_id        |= ERID_Tx_Timeout;
+        if (state->app_flags & APP_UsbInOverflow) frame_data[1] |= ER1_Rx_Buffer_Overflow;
+        if (state->app_flags & APP_CanTxOverflow) frame_data[1] |= ER1_Tx_Buffer_Overflow;
+
+        // These flags are totally useless as the information is already in the bytes 1 and 2,
+        // but for compatibility with the unintelligent legacy protocol they are also set.
+        if (frame_data[1] > 0) can_id |= ERID_Controller_problem;
+        if (frame_data[2] > 0) can_id |= ERID_Protocol_violation;
+
+        // This flag is totally useless as the information is already in the bytes 6 and 7,
+        // but for compatibility with the unintelligent legacy protocol it is also set.
+        if (frame_data[6] || frame_data[7])
+            can_id |= ERID_TxRx_error_counter; // same flag 0x200 has different meaning in ElmüSoft / legacy mode
+
         frame_gs->channel = channel;
         frame_gs->echo_id = ECHO_RxData;
         frame_gs->can_id  = can_id | CAN_ID_Error;
         frame_gs->can_dlc = 8;
         frame_gs->pack_classic.timestamp_us = u32_Timestamp;
     }
-    
+
     // Elmue: exact message size (without timestamp 4 bytes less), legacy: classic frame (24 bytes)
     uint32_t msg_size = GLB_ProtoElmue ? frame_elmue->header.size : 24;
-    buf_put_copy(buf_get_inst_for_usb(channel), &k_HostFrame, msg_size); // overflow is reported in buf_process()
-
-    error_clear(channel);
+    // overflow is reported in buf_process(). If the ring is full the errors stay and are reported again later (see control_report_errors()).
+    return buf_put_copy(buf_get_inst_for_usb(channel), &k_HostFrame, msg_size);
 }
 
 // Send a debug message or busload report to the host (Elmue messages: kStringElmue, kBusloadElmue)
