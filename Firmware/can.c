@@ -86,6 +86,26 @@ void can_init()
 #endif
 }
 
+// If the pin is used as CAN or Terminator pin return error in system_set_pin_status()
+bool can_is_pin_used(GPIO_TypeDef* gpio_port, uint16_t gpio_pin)
+{
+    for (int C=0; C<CHANNEL_COUNT; C++)
+    {       
+        if (gpio_port == SET_TermPorts[C] && gpio_pin == SET_TermPins[C])
+            return true;
+        
+        // SET_CanPins always contains 2 pins (e.g. GPIO_PIN_5 | GPIO_PIN_6)
+        if (gpio_port == SET_CanPorts[C] && (gpio_pin & SET_CanPins[C]) > 0)
+            return true;   
+    }
+    
+#if defined(CAN_TRX_ENABLE_PIN)
+    if (gpio_port == CAN_TRX_ENABLE_PORT && gpio_pin == CAN_TRX_ENABLE_PIN)
+        return true;
+#endif    
+    return false;
+}
+
 // called from init() and close() --> reset variable for the next can_open().
 // reset only variables here that cannot be reset in can_open()
 void can_reset(uint8_t channel)

@@ -337,29 +337,17 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
                 break;
             }
             case ELM_ReqGetPinStatus:
-                // ePinID must be transmitted in wValue
-                // Normally wValue transmits the channel index, but processor pins do not depend on channels.
-                switch (pin_id)
-                {
-                    case PINID_BOOT0: // currently the only implemented pin (PINST_High is irrelevant here)
-                    {
-                        eOptionStatus status = system_is_option_enabled(OPT_BOOT0_Enable);
-                        if (status == Option_Unavailable)
-                        {
-                            ELM_LastError = FBK_UnsupportedFeature;
-                            return false;
-                        }
-                        value16 = (status == Option_Active) ? PINST_Enabled : 0;
-                        break;
-                    }
-                    default:
-                        ELM_LastError = FBK_InvalidParameter;
-                        return false;
-                }
+            {
+                ePinStatus e_Status;
+                ELM_LastError = system_get_pin_status(pin_id, &e_Status);
+                if (ELM_LastError != FBK_Success)
+                    return false;
+
+                value16 = e_Status;
                 src = &value16;
                 len = sizeof(uint16_t);
                 break;
-
+            }
             case ELM_ReqReadFlash:
                 // The first 2 bytes of the flash segment contain the length of the data
                 src = (void*)(flash_addr + 2);
@@ -554,15 +542,7 @@ bool control_setup_OUT_data()
         case ELM_ReqSetPinStatus:
         {
             kPinStatus* pin_status = (kPinStatus*)ep0_buf;
-
-            // Enabling the pin needs not to be implemented here.
-            // The pin is automatically enabled when entering DFU mode in dfu_switch_to_bootloader()
-            if (pin_status->PinID == PINID_BOOT0 && pin_status->Operation == PINOP_Disable)
-            {
-                ELM_LastError = system_set_option_bytes(OPT_BOOT0_Disable);
-                break;
-            }
-            ELM_LastError = FBK_InvalidParameter;
+            ELM_LastError = system_set_pin_status(pin_status->PinID, pin_status->Operation);
             break;
         }
         case ELM_ReqWriteFlash:

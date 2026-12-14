@@ -115,6 +115,7 @@ eFeedback  can_add_host_filter(uint8_t channel, bool extended, uint32_t filter, 
 eFeedback  can_clear_host_filters(uint8_t channel);
 eFeedback  can_set_bridge_filter(uint8_t src_channel, uint8_t dest_channel, uint8_t filter_index, bool enable, bool extended, bool block, uint32_t filter, uint32_t mask);
 void       can_schedule_busoff_recovery(uint8_t channel, bool delay);
+bool       can_is_pin_used(GPIO_TypeDef* gpio_port, uint16_t gpio_pin);
 
 can_bitrate_cfg*     can_getBitrate(uint8_t channel, bool get_data);
 FDCAN_HandleTypeDef* can_get_handle(uint8_t channel);

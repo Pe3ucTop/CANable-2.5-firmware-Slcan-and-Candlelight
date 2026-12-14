@@ -49,6 +49,8 @@ void          system_sof_latch(uint32_t tim2_cnt, uint16_t frame);
 bool          system_get_sof_time(uint32_t* sof_timestamp, uint16_t* frame, uint32_t* now);
 uint32_t      system_get_flash_addr(uint32_t segment);
 eFeedback     system_write_flash(uint32_t segment, uint8_t* buffer, uint16_t data_len);
+eFeedback     system_set_pin_status(ePinID e_Pin, ePinOperation e_Operation);
+eFeedback     system_get_pin_status(ePinID e_Pin, ePinStatus* e_Status);
 
 // ARM's
 // "Application Note 321 ARM Cortex-M Programming Guide to Memory Barrier Instructions"

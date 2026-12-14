@@ -79,6 +79,23 @@ bool led_init()
     return true;
 }
 
+// If the pin is used as LED pin return error in system_set_pin_status()
+bool led_is_pin_used(GPIO_TypeDef* gpio_port, uint16_t gpio_pin)
+{
+    for (int C=0; C<CHANNEL_COUNT; C++)
+    {       
+        if (gpio_port == SET_LedRxPorts[C] && gpio_pin == SET_LedRxPins[C])
+            return true;
+        if (gpio_port == SET_LedTxPorts[C] && gpio_pin == SET_LedTxPins[C])
+            return true;
+    }
+#ifdef LED_PWR_PIN  
+    if (gpio_port == LED_PWR_PORT && gpio_pin == LED_PWR_PIN)
+        return true;
+#endif  
+    return false;
+}
+
 // -------------------------------------------------------------------
 
 // when the operating system goes into sleep mode --> USB suspended --> turn off all LED's

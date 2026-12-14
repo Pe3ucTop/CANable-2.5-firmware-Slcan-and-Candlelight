@@ -17,7 +17,7 @@
 // This version defines which Slcan commands are available.
 // The first version was 100. See manual for version history.
 // (Candlelight does not need a version number because it returns the supported features as bit flags)
-#define SLCAN_VERSION          106
+#define SLCAN_VERSION          107
 
 // If this is != 0 all baudrates will be printed to verify all CAN_NOM_BITTIMING_xxx and CAN_DATA_BITTIMING_xxx
 #define VERIFY_ALL_BAUDRATES   0
@@ -96,6 +96,7 @@ eFeedback control_parse_str    (uint8_t channel, char buf[], int len);
 eFeedback control_host_filter  (uint8_t channel, char buf[]);
 eFeedback control_bridge_filter(uint8_t channel, char buf[], bool enable);
 eFeedback control_parse_flash  (uint8_t channel, char buf[]);
+eFeedback control_parse_gpio   (uint8_t channel, char buf[]);
 eFeedback control_set_baudrate (uint8_t channel, bool set_data, char baud_chr);
 
 // ==================================================================================================================
@@ -466,6 +467,9 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
                 return FBK_RetString;
             }
 
+            if (strncmp(buf, "*Pin", 4) == 0)
+                return control_parse_gpio(channel, buf);
+
             if (strncmp(buf, "*Flash:", 7) == 0)
                 return control_parse_flash(channel, buf);
 
@@ -807,6 +811,50 @@ eFeedback control_parse_flash(uint8_t channel, char buf[])
         default:
             return FBK_InvalidParameter;
     }
+}
+
+// buf = "*PinB6:0"  --> configure GPIO pin PB6  = Output, Push/Pull, Set status = Low
+// buf = "*PinC11:1" --> configure GPIO pin PC11 = Output, Push/Pull, Set status = High
+// buf = "*PinE2:D"  --> configure GPIO pin PE2  = Input, pull Down resistor
+// buf = "*PinA9:U"  --> configure GPIO pin PA9  = Input, pull Up   resistor
+// buf = "*PinD14:N" --> configure GPIO pin PD14 = Input, No resistor
+// buf = "*PinB8:?"  --> read      GPIO pin PB8 status (High/Low)
+eFeedback control_parse_gpio(uint8_t channel, char buf[])
+{
+    int pos = 4;
+    char port = buf[pos++];
+    if (port < 'A' || port > 'G')
+        return FBK_InvalidParameter;
+    
+    uint32_t pin;
+    if (!utils_parse_next_decimal(buf, &pos, ':', &pin))
+        return FBK_InvalidParameter;
+    
+    // PINID_A_0 = 0x10
+    ePinID e_Pin = ((port - 'A' + 1) << 4) | pin;    
+    
+    ePinOperation e_Operation;
+    switch (buf[pos])
+    {
+        case '?':
+        {
+            ePinStatus e_Status;
+            eFeedback e_Error = system_get_pin_status(e_Pin, &e_Status);
+            if (e_Error != FBK_Success)
+                return e_Error;
+            
+            char* resp = (e_Status & PINST_High) ? "+1\r" : "+0\r";
+            buf_enqueue_cdc(channel, resp, 3);
+            return FBK_RetString;
+        }
+        case '0': e_Operation = PINOP_OutLow;     break;
+        case '1': e_Operation = PINOP_OutHigh;    break;
+        case 'U': e_Operation = PINOP_InPullUp;   break;
+        case 'D': e_Operation = PINOP_InPullDown; break;
+        case 'N': e_Operation = PINOP_InNoPull;   break;
+        default:  return FBK_InvalidParameter;
+    }
+    return system_set_pin_status(e_Pin, e_Operation);
 }
 
 // This function is called approx 100 times in one millisecond from can_process()
