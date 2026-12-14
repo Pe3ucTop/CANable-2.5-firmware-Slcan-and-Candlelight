@@ -111,61 +111,67 @@ void control_init()
     }
 }
 
-// buf must have space for SLCAN_MTU + 1 characters.
-// len > SLCAN_MTU means that the line was too long: only the first SLCAN_MTU characters are in buf.
-void control_parse_command(char* buf, int len)
-{
-    // A line that was too long is rejected as a whole. Otherwise its end could be executed as a command.
-    bool too_long = len > SLCAN_MTU;
-    if (too_long)
-        len = SLCAN_MTU;
-
-    // IMPORTANT: Terminate the command string with zero
-    buf[len] = 0;
-
+// if overflow == true --> the host has sent a too long command --> send error response
+void control_parse_command(char* buf, int len, bool overflow)
+{   
     uint8_t channel = 0;
-    switch (buf[0])
+    if (len > 0)
     {
+        switch (buf[0])
+        {
 #if CHANNEL_COUNT > 1
-        case '&': channel = 1; buf ++; len --; break;
+            case '&': channel = 1; buf ++; len --; break;
 #endif
 #if CHANNEL_COUNT > 2
-        case '$': channel = 2; buf ++; len --; break;
+            case '$': channel = 2; buf ++; len --; break;
 #endif
+        }
     }
 
-    // Execute Slcan command
-    eFeedback e_Ret = too_long ? FBK_InvalidCommand : control_parse_str(channel, buf, len);
-    
-    // Send feedback
-    switch (e_Ret)
+    eFeedback e_Ret;
+    if (overflow) // Command longer than max MTU size
     {
-        case FBK_RetString: // response has already been written with buf_enqueue_cdc()
-            break;
-            
-        case FBK_Success:
-            if (GLB_UserFlags[channel] & USR_Feedback)
-                buf_enqueue_cdc(channel, "#\r", 2); // Advanced mode: return "#\r" for success
-            else
-                buf_enqueue_cdc(channel, "\r", 1);  // Legacy Mode: return <CR> character for success
-            break;
-            
-        default: // several errors
-            if (GLB_UserFlags[channel] & USR_Feedback)
-            {
-                char s8_Error[3] = { '#', e_Ret, '\r' }; // Advanced mode: return "#4\r" for error 4 (FBK_AdapterMustBeClosed)
-                buf_enqueue_cdc(channel, s8_Error, 3);
-            }
-            else 
-                buf_enqueue_cdc(channel, "\x07", 1);     // Legacy Mode: return <BEL> character for error
-            break;
+        e_Ret = FBK_InvalidCommand;
     }
+    else
+    {
+        // Execute Slcan command
+        e_Ret = control_parse_str(channel, buf, len);
+        
+        // Send positive response
+        switch (e_Ret)
+        {
+            case FBK_RetString: // response has already been written with buf_enqueue_cdc()
+                return;
+                
+            case FBK_Success:
+                if (GLB_UserFlags[channel] & USR_Feedback)
+                    buf_enqueue_cdc(channel, "#\r", 2); // Advanced mode: return "#\r" for success
+                else
+                    buf_enqueue_cdc(channel, "\r", 1);  // Legacy Mode: return <CR> character for success
+                return;
+            default:
+                break;
+        }
+    }
+
+    // Send error response
+    if (GLB_UserFlags[channel] & USR_Feedback)
+    {
+        char s8_Error[3] = { '#', e_Ret, '\r' }; // Advanced mode: return "#4\r" for error FBK_AdapterMustBeClosed
+        buf_enqueue_cdc(channel, s8_Error, 3);
+    }
+    else 
+        buf_enqueue_cdc(channel, "\x07", 1);     // Legacy Mode: return <BEL> character for error
 }
 
 // Parse an incoming slcan command from the USB CDC port.
 // The termination '\r' has already been removed.
 eFeedback control_parse_str(uint8_t channel, char buf[], int len)
 {
+    // IMPORTANT: Terminate the command string with zero
+    buf[len] = 0;
+    
     // Flash the Rx LED very shortly if bus is closed
     // ATTENTION: If the bus is closed the Tx LED is on, so this is not the same as Rx flashing with bus open.
     if (!can_is_open(channel))
@@ -208,19 +214,19 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
                 // Timestamps should be generated in the host application instead of slowing down the USB traffic.
                 switch (buf[i])
                 {
-                    case 'A':                                        // "MA"  Enable Auto re-transmit (same as legacy "A1")
+                    case 'A':  // "MA"  Enable Auto re-transmit (same as legacy "A1")
                         if (can_is_open(channel)) return FBK_AdapterMustBeClosed;
-                        GLB_UserFlags[channel] |=  USR_Retransmit;
+                        GLB_UserFlags[channel] |= USR_Retransmit;
                         break;
-                    case 'a':                                        // "Ma"
+                    case 'a':  // "Ma"  Disable Auto re-transmit
                         if (can_is_open(channel)) return FBK_AdapterMustBeClosed;
                         GLB_UserFlags[channel] &= ~USR_Retransmit;
                         break;
-                    case 'B':                                        // "MB"  Enable automatic Bus Off recovery
-                        GLB_UserFlags[channel] |= USR_AutoRecover;
+                    case 'B':  // "MB"  Enable automatic Bus Off recovery
+                        GLB_UserFlags[channel] |= USR_AutoRecover; 
                         can_schedule_busoff_recovery(channel, false); // in case the bus is already Off --> recover now
                         break;
-                    case 'b': GLB_UserFlags[channel] &= ~USR_AutoRecover; break; // "Mb"  Disable automatic Bus Off recovery
+                    case 'b': GLB_UserFlags[channel] &= ~USR_AutoRecover; break; // "Mb"
                     case 'D': GLB_UserFlags[channel] |=  USR_DebugReport; break; // "MD"  Enable string debug messages
                     case 'd': GLB_UserFlags[channel] &= ~USR_DebugReport; break; // "Md"
                     case 'E': GLB_UserFlags[channel] |=  USR_ErrorReport; break; // "ME"  Enable CAN bus error reports
@@ -446,14 +452,14 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
             // The response will be received by the host because the bootloader is started with a delay of 300 ms.
             if (strcmp(buf, "*DFU") == 0)
                 return dfu_switch_to_bootloader(); // closes adapter
-
+            
             // Set register OPTR, bit nSWBOOT0 = 0 --> Disable processor pin BOOT0 --> always boot into main flash memory
             // Read https://netcult.ch/elmue/CANable Firmware Update
             // Enabling the pin needs not to be implemented here.
             // The pin is automatically enabled when entering DFU mode in dfu_switch_to_bootloader()
             if (strcmp(buf, "*Boot0:Off") == 0)
                 return system_set_option_bytes(OPT_BOOT0_Disable);
-
+            
             // return if the pin BOOT0 is enabled or disabled
             if (strcmp(buf, "*Boot0:?") == 0)
             {
@@ -461,7 +467,7 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
                 eOptionStatus status = system_is_option_enabled(OPT_BOOT0_Enable);
                 if (status == Option_Unavailable)
                     return FBK_UnsupportedFeature;
-                
+                               
                 char* resp = (status == Option_Active) ? "+1\r" : "+0\r";
                 buf_enqueue_cdc(channel, resp, 3);
                 return FBK_RetString;
@@ -571,14 +577,12 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
     if (tx_header.TxFrameType != FDCAN_REMOTE_FRAME)
     {
         int8_t byte_count = utils_dlc_to_byte_count(dlc_code);
-        // Parse data bytes. The count must match the DLC exactly: missing digits fail at the terminating zero.
-        // A command that lost its end (e.g. a host that ignores a partial write() on a non-blocking port)
-        // and was joined with the next command must not be sent with wrong data.
+        // Parse data bytes
         for (uint8_t i = 0; i < byte_count; i++)
         {
             uint32_t byte_val;
             if (!utils_parse_hex_value(buf, &parse_loc, 2, &byte_val))
-                return FBK_InvalidParameter;
+                return FBK_InvalidParameter; // invalid hex digit or terminating zero reached
 
             tx_data[i] = byte_val;
         }
@@ -864,8 +868,8 @@ void control_report_errors(uint8_t channel, uint32_t tick_now)
 {
     if (!error_is_report_due(channel, tick_now))
         return;
-
-    // get errors that are still present after the last error_clear()
+    
+    // get active errors
     kCanErrorState* state = error_get_state(channel);
 
     // Bus status and last protocol error (FDCAN_PROTOCOL_ERROR_ACK) have few values --> pack both into one byte
@@ -874,7 +878,10 @@ void control_report_errors(uint8_t channel, uint32_t tick_now)
                                             (uint8_t)state->app_flags,
                                             (uint8_t)state->tx_err_count,
                                             (uint8_t)state->rx_err_count);
-    buf_enqueue_cdc(channel, tempbuf, 10);
+
+    if (!buf_enqueue_cdc(channel, tempbuf, 10))
+        return; // Buffer full --> do not yet clear errors!
+    
     error_clear(channel);
 }
 

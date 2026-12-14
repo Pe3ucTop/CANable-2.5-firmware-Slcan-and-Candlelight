@@ -41,10 +41,10 @@ static int8_t CDC_Init_FS(void)
 {
     USBD_CDC_SetTxBuffer((uint8_t *)buf_cdc_tx.data[buf_cdc_tx.tail], 0);
     // USBD_CDC_Init() starts receiving into data[head] after this function
-    buf_cdc_rx.head  = 0;
-    buf_cdc_rx.tail  = 0;
-    buf_cdc_rx.pos   = 0;
-    buf_cdc_rx.armed = true;
+    buf_cdc_rx.head = 0;
+    buf_cdc_rx.tail = 0;
+    buf_cdc_rx.pos  = 0;
+    buf_cdc_rx.receiving = true;
     USBD_CDC_SetRxBuffer((uint8_t *)buf_cdc_rx.data[buf_cdc_rx.head]);
     return (USBD_OK);
 }
@@ -138,11 +138,11 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
   */
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
-    if (!buf_cdc_rx.armed)
+    if (!buf_cdc_rx.receiving)
     {
         // With double buffering one more packet may already be in the second PMA buffer when the transfer completed.
-        // The HAL appends it to the last buffer, which has space for one packet. USBD_CDC_PauseRx() has set
-        // xfer_len = 0, so the HAL completes here and the endpoint NAKs.
+        // The HAL appends it to the last buffer, which has space for one packet. 
+        // USBD_CDC_PauseRx() has set xfer_len = 0, so the HAL completes here and the endpoint NAKs.
         // This can only happen while all buffers are full, so the last buffer is not being parsed now.
         uint32_t last = (buf_cdc_rx.head + BUF_CDC_RX_NUM_BUFS - 1) % BUF_CDC_RX_NUM_BUFS;
         buf_cdc_rx.msglen[last] = MIN(*Len, BUF_CDC_RX_BUF_SIZE);
@@ -150,12 +150,12 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
     }
 
     buf_cdc_rx.msglen[buf_cdc_rx.head] = *Len;
-    buf_cdc_rx.head  = (buf_cdc_rx.head + 1) % BUF_CDC_RX_NUM_BUFS;
-    buf_cdc_rx.armed = false;
-
-    // Flow control: if all buffers are full, do not receive. The endpoint NAKs until buf_process() frees a buffer.
-    buf_cdc_rx_arm();
-    if (!buf_cdc_rx.armed)
+    buf_cdc_rx.head      = (buf_cdc_rx.head + 1) % BUF_CDC_RX_NUM_BUFS;
+    buf_cdc_rx.receiving = false;
+    buf_cdc_rx_next();
+    
+    // If all buffers are full, do not receive. The endpoint NAKs until buf_process() frees a buffer.    
+    if (!buf_cdc_rx.receiving)
         USBD_CDC_PauseRx();
     return USBD_OK;
 }

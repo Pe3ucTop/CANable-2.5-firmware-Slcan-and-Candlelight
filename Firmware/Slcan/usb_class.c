@@ -55,16 +55,16 @@
 // See "STM32G4 Series - Chapter USB.pdf" --> page 6 in subfolder Documentation
 // See USB_ActivateEndpoint() --> PCD_SET_EP_TX_ADDRESS() and PCD_SET_EP_DBUF_ADDR()
 // OUT is double buffered: the host can send the next packet while the firmware copies the previous one.
-// With single buffering the endpoint NAKs after each packet, which limits OUT to approx 400 kB/s.
-// IN stays single buffered: HAL_PCD_EP_DB_Transmit() frees the PMA buffer after the DataIn callback, which may
-// already have started the next transfer. Under load this stopped the IN endpoint forever.
+// With single buffering the endpoint would NAK after each packet, which would limit OUT to approx 400 kB/s.
+// IN must stay single buffered: HAL_PCD_EP_DB_Transmit() frees the PMA buffer after the DataIn callback, which may
+// already have started the next transfer. Under load this resulted in stopping the IN endpoint forever.
 // -----------------------------------
-// Endpoint 0 IN + OUT single = 8 byte 
-// Endpoint 1 IN + --- single = 8 byte (4 byte unused)
-// Endpoint 2 -- + OUT double = 8 byte
-// Endpoint 3 IN + --- single = 8 byte (4 byte unused)
+// Endpoint 0 IN + OUT single = 8 byte SETUP
+// Endpoint 1 IN + --- single = 8 byte CAN Rx Packets      (4 byte unused)
+// Endpoint 2 -- + OUT double = 8 byte CAN Tx Packets
+// Endpoint 3 IN + --- single = 8 byte Notification events (4 byte unused)
 // Total:                      32 byte
-#define BTABLE_SIZE      32
+#define BTABLE_SIZE            32
 
 // ----- Globals
 extern PCD_HandleTypeDef            PCD_Handle;
@@ -146,7 +146,7 @@ __ALIGN_BEGIN uint8_t USBD_ConfigDescFS[] __ALIGN_END =
     0x01,                           // bNumEndpoints: One endpoints used 
     0x02,                           // bInterfaceClass: Communication Interface Class 
     0x02,                           // bInterfaceSubClass: Abstract Control Model 
-    0x00,                           // bInterfaceProtocol: none. Not 0x01 = AT commands: then ModemManager probes the port with AT commands
+    0x00,                           // bInterfaceProtocol: No protocol specified
     0x00,                           // iInterface:  (String not used) 
 
     // Header Functional Descriptor
@@ -195,7 +195,7 @@ __ALIGN_BEGIN uint8_t USBD_ConfigDescFS[] __ALIGN_END =
     0x02,                                // bNumEndpoints: Two endpoints used 
     0x0A,                                // bInterfaceClass: CDC 
     0x00,                                // bInterfaceSubClass: 
-    0x00,                                // bInterfaceProtocol: 
+    0x00,                                // bInterfaceProtocol: No protocol specified
     0x00,                                // iInterface:  (String not used)  
 
     // Data OUT Endpoint Descriptor
@@ -244,7 +244,7 @@ __ALIGN_BEGIN uint8_t USBD_ConfigDescHS[] __ALIGN_END =
     0x01,                           // bNumEndpoints: One endpoints used 
     0x02,                           // bInterfaceClass: Communication Interface Class 
     0x02,                           // bInterfaceSubClass: Abstract Control Model 
-    0x00,                           // bInterfaceProtocol: none. Not 0x01 = AT commands: then ModemManager probes the port with AT commands
+    0x00,                           // bInterfaceProtocol: No protocol specified
     0x00,                           // iInterface:  (String not used) 
 
     // Header Functional Descriptor
@@ -293,7 +293,7 @@ __ALIGN_BEGIN uint8_t USBD_ConfigDescHS[] __ALIGN_END =
     0x02,                           // bNumEndpoints: Two endpoints used 
     0x0A,                           // bInterfaceClass: CDC 
     0x00,                           // bInterfaceSubClass: 
-    0x00,                           // bInterfaceProtocol: 
+    0x00,                           // bInterfaceProtocol: No protocol specified
     0x00,                           // iInterface:  (String not used) 
 
     // Data OUT Endpoint Descriptor
@@ -340,7 +340,7 @@ __ALIGN_BEGIN uint8_t USBD_OtherSpeedDesc[] __ALIGN_END =
     0x01,                           // bNumEndpoints: One endpoints used 
     0x02,                           // bInterfaceClass: Communication Interface Class 
     0x02,                           // bInterfaceSubClass: Abstract Control Model 
-    0x00,                           // bInterfaceProtocol: none. Not 0x01 = AT commands: then ModemManager probes the port with AT commands
+    0x00,                           // bInterfaceProtocol: No protocol specified
     0x00,                           // iInterface:  (String not used) 
 
     // Header Functional Descriptor
@@ -389,7 +389,7 @@ __ALIGN_BEGIN uint8_t USBD_OtherSpeedDesc[] __ALIGN_END =
     0x02,                           // bNumEndpoints: Two endpoints used 
     0x0A,                           // bInterfaceClass: CDC 
     0x00,                           // bInterfaceSubClass: 
-    0x00,                           // bInterfaceProtocol: 
+    0x00,                           // bInterfaceProtocol: No protocol specified
     0x00,                           // iInterface:  (String not used) 
 
     // Data OUT Endpoint Descriptor
@@ -436,11 +436,12 @@ USBD_StatusTypeDef USBD_ConfigureEndpoints()
 {
     uint32_t addr = BTABLE_SIZE;
     
-    if (!USBD_LL_ConfigurePMA(0x00,        false, &addr, USB_MAX_EP0_SIZE)            || // EP 0 OUT, 64 byte, bulk
-        !USBD_LL_ConfigurePMA(0x80,        false, &addr, USB_MAX_EP0_SIZE)            || // EP 0 IN,  64 byte, bulk
-        !USBD_LL_ConfigurePMA(CDC_OUT_EP,  true,  &addr, CDC_DATA_FS_OUT_PACKET_SIZE) || // EP 2 OUT, 2 x 64 byte, bulk, double buffered
-        !USBD_LL_ConfigurePMA(CDC_IN_EP,   false, &addr, CDC_DATA_FS_IN_PACKET_SIZE)  || // EP 1 IN,  64 byte, bulk
-        !USBD_LL_ConfigurePMA(CDC_NOTI_EP, false, &addr, CDC_NOTI_PACKET_SIZE))          // EP 3 IN,   8 byte, interrupt, 16 ms
+    // read the comment for BTABLE_SIZE
+    if (!USBD_LL_ConfigurePMA(0x00,        false, &addr, USB_MAX_EP0_SIZE)            || // EP 00 OUT, 64 byte, bulk
+        !USBD_LL_ConfigurePMA(0x80,        false, &addr, USB_MAX_EP0_SIZE)            || // EP 80 IN,  64 byte, bulk
+        !USBD_LL_ConfigurePMA(CDC_IN_EP,   false, &addr, CDC_DATA_FS_IN_PACKET_SIZE)  || // EP 81 IN,  64 byte, bulk
+        !USBD_LL_ConfigurePMA(CDC_OUT_EP,  true,  &addr, CDC_DATA_FS_OUT_PACKET_SIZE) || // EP 02 OUT, 2 x 64 byte, bulk, double buffered
+        !USBD_LL_ConfigurePMA(CDC_NOTI_EP, false, &addr, CDC_NOTI_PACKET_SIZE))          // EP 83 IN,  8 byte, interrupt, 16 ms
         return USBD_FAIL; // PMA buffer overflow
         
     return USBD_OK;
@@ -718,8 +719,8 @@ uint8_t USBD_CDC_SetRxBuffer(uint8_t  *pbuff)
   */
 uint8_t USBD_CDC_TransmitPacket()
 {
-  if (!Class_InitDone)
-      return USBD_FAIL;
+    if (!Class_InitDone)
+        return USBD_FAIL;
   
     if (CDC_Handle.TxState != 0)
         return USBD_BUSY;
@@ -770,7 +771,7 @@ uint32_t USBD_CDC_GetRxCount()
 
 // Stop receiving after an OUT transfer has completed, until USBD_CDC_ReceivePacket() is called again.
 // The HAL sets NAK on a double buffered endpoint only if the transfer ended with a full packet.
-// After a short packet the endpoint stays VALID and a following full packet would restart the transfer
+// After a short packet the endpoint stays valid and a following full packet would restart the transfer
 // in the HAL and be written behind the end of the buffer.
 // xfer_len = 0 makes the HAL complete (and NAK) after a packet that is already in the second PMA buffer.
 // Called from the OUT callback.
