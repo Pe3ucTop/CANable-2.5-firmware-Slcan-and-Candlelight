@@ -17,7 +17,7 @@
 // This version defines which Slcan commands are available.
 // The first version was 100. See manual for version history.
 // (Candlelight does not need a version number because it returns the supported features as bit flags)
-#define SLCAN_VERSION          105
+#define SLCAN_VERSION          106
 
 // If this is != 0 all baudrates will be printed to verify all CAN_NOM_BITTIMING_xxx and CAN_DATA_BITTIMING_xxx
 #define VERIFY_ALL_BAUDRATES   0
@@ -215,6 +215,11 @@ eFeedback control_parse_str(uint8_t channel, char buf[], int len)
                         if (can_is_open(channel)) return FBK_AdapterMustBeClosed;
                         GLB_UserFlags[channel] &= ~USR_Retransmit;
                         break;
+                    case 'B':                                        // "MB"  Enable automatic Bus Off recovery
+                        GLB_UserFlags[channel] |= USR_AutoRecover;
+                        can_schedule_busoff_recovery(channel, false); // in case the bus is already Off --> recover now
+                        break;
+                    case 'b': GLB_UserFlags[channel] &= ~USR_AutoRecover; break; // "Mb"  Disable automatic Bus Off recovery
                     case 'D': GLB_UserFlags[channel] |=  USR_DebugReport; break; // "MD"  Enable string debug messages
                     case 'd': GLB_UserFlags[channel] &= ~USR_DebugReport; break; // "Md"
                     case 'E': GLB_UserFlags[channel] |=  USR_ErrorReport; break; // "ME"  Enable CAN bus error reports

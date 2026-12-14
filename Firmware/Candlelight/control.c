@@ -67,7 +67,8 @@ void control_init()
                                    GS_DevFlagGetErrorState  |
                                    ELM_DevFlagProtocolElmue |
                                    ELM_DevFlagSendUsbBlobs  |
-                                   ELM_DevFlagStreamUsb;
+                                   ELM_DevFlagStreamUsb     |
+                                   MKB_DevFlagManualRecover;
     if (SET_TermPins[0] > 0)
         GS_CapabilityClassic.feature |= GS_DevFlagTermination;
 
@@ -134,7 +135,7 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
 
     // To enable the new ElmüSoft commands the host must send as the first command:
     // GS_ReqSetDeviceMode with GS_ModeReset and ELM_DevFlagProtocolElmue.
-    if (req->bRequest >= ELM_ReqFIRST && !GLB_ProtoElmue)
+    if (req->bRequest >= ELM_ReqFIRST && req->bRequest <= ELM_ReqLAST && !GLB_ProtoElmue)
     {
         ELM_LastError = FBK_InvalidCommand;
         return false; // stall endpoint 0
@@ -232,6 +233,10 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
                     return false; // stall endpoint 0
                 }
                 min_len = req->wLength;
+                break;
+            case MKB_ReqRecoverBusOff:
+                can_schedule_busoff_recovery(channel, false);
+                min_len = 0;
                 break;
             default:
                 ELM_LastError = FBK_InvalidCommand;
@@ -453,8 +458,9 @@ void control_setup_OUT_data()
             // ----------------
 
             GLB_UserFlags[channel] = USR_CandleDefault; // reset channel flags to their default
-            if (dev_Mode->flags & GS_DevFlagOneShot)   GLB_UserFlags[channel] &= ~USR_Retransmit;
-            if (dev_Mode->flags & GS_DevFlagTimestamp) GLB_UserFlags[channel] |=  USR_Timestamp;
+            if (dev_Mode->flags &  GS_DevFlagOneShot)       GLB_UserFlags[channel] &= ~USR_Retransmit;
+            if (dev_Mode->flags & MKB_DevFlagManualRecover) GLB_UserFlags[channel] &= ~USR_AutoRecover;
+            if (dev_Mode->flags &  GS_DevFlagTimestamp)     GLB_UserFlags[channel] |=  USR_Timestamp;
 
             if (GLB_ProtoElmue)
             {

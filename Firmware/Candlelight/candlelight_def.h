@@ -45,6 +45,11 @@ typedef enum // transferred as 8 bit
     ELM_ReqReadFlash,          // Read  user data from a segment in flash memory
     ELM_ReqWriteFlash,         // Write user data to   a segment in flash memory
     ELM_ReqGetTimeSync,        // PROPOSAL: kTimeSync: TIM2 timestamp at the last USB SOF + USB frame number + current TIM2 timestamp
+    // Commands 29, 30, 31 reserved
+    ELM_ReqLAST          = 31, // Stupidly Marc Kleine Budde reserved only 4 ELM commands to be added in the future!
+
+    // ----------- MKB commands added by Marc Kleine Budde -----------
+    MKB_ReqRecoverBusOff = 32, // Recover from Bus Off state manually by SETUP command
 } eUsbRequest;
 
 // These flags are used to enable/disable a mode with GS_ReqSetDeviceMode 
@@ -140,6 +145,12 @@ typedef enum // transferred as 32 bit
     // The host must be able to split the stream into messages using kHeader.size and must not assume that a USB transfer ends with a short packet.
     // Current hosts do NOT support this. Without this flag a transfer of 64*n bytes is always terminated with a ZLP.
     ELM_DevFlagStreamUsb              = 0x20000, // bit 17
+
+    // --------------- MKB Flags added by Marc Kleine Budde --------------------
+
+    // If this flag is set, automatic recovery from Bus Off state is disabled.
+    // To recover from Bus Off the host can send manually the command MKB_ReqRecoverBusOff.
+    MKB_DevFlagManualRecover          = 0x40000, // bit 18
 } eDeviceFlags;
 
 // ==============================================================================
