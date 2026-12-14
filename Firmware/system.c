@@ -26,6 +26,7 @@ static volatile uint16_t sof_frame      = 0;     // USB frame number (11 bit) of
 // private functions
 bool system_init_timestamp();
 bool system_pin_to_gpio(ePinID e_Pin, GPIO_TypeDef** pgpio_port, uint16_t* pgpio_pin);
+bool system_is_pin_reserved(GPIO_TypeDef* gpio_port, uint16_t gpio_pin);
 
 // See "STM32G4/G0 Series - Clock Generation.png" in subfolder "Documentation"
 bool system_init(void)
@@ -683,7 +684,8 @@ eFeedback system_set_pin_status(ePinID e_Pin, ePinOperation e_Operation)
     if (system_pin_to_gpio(e_Pin, &gpio_port, &gpio_pin))
     {
         if (led_is_pin_used(gpio_port, gpio_pin) ||
-            can_is_pin_used(gpio_port, gpio_pin))
+            can_is_pin_used(gpio_port, gpio_pin) ||
+            system_is_pin_reserved(gpio_port, gpio_pin))
             return FBK_InvalidParameter; // the pin is used for a LED, CAN,... --> do not modify
               
         GPIO_InitTypeDef init_struct = {0}; // set defaults: Pull = GPIO_NOPULL, Alternate = 0
@@ -754,6 +756,27 @@ eFeedback system_get_pin_status(ePinID e_Pin, ePinStatus* e_Status)
 }
 
 // Load processor model specific values
+// Pins that must never be changed by the host, otherwise the adapter stops working until power-on reset:
+// PA11/PA12 = USB D-/D+, PA13/PA14 = SWD (debugger), PF0/PF1 = quartz (if used), NRST (PG10 on G4, PF2 on G0).
+// Added in this fork, upstream does not check these pins.
+bool system_is_pin_reserved(GPIO_TypeDef* gpio_port, uint16_t gpio_pin)
+{
+    if (gpio_port == GPIOA && (gpio_pin & (GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14)))
+        return true;
+#if HSE_VALUE > 0
+    if (gpio_port == GPIOF && (gpio_pin & (GPIO_PIN_0 | GPIO_PIN_1)))
+        return true;
+#endif
+#if defined(GPIOG)
+    if (gpio_port == GPIOG && (gpio_pin & GPIO_PIN_10)) // NRST on STM32G4
+        return true;
+#else
+    if (gpio_port == GPIOF && (gpio_pin & GPIO_PIN_2))  // NRST on STM32G0
+        return true;
+#endif
+    return false;
+}
+
 bool system_pin_to_gpio(ePinID e_Pin, GPIO_TypeDef** gpio_port, uint16_t* gpio_pin)
 {
     // Load values defined in the HAL of the corresponding processor
