@@ -388,14 +388,9 @@ bool control_setup_request(USBD_SetupReqTypedef *req)
 // Second Stage: The OUT data of a SETUP vendor request from the host has been received in the Endpoint 0 buffer.
 // See "USB Tutorial.chm" in subfolder "Documentation"
 // This function is called from ISR handler -> HAL_PCD_DataOutStageCallback -> USBD_LL_DataOutStage() -> USB_EP0_RxReady()
-// IMPORTANT:
-// The HAL does not allow to stall endpoint 0 in this stage anymore.
-// If the host has sent invalid data for BitTiming or for a Filter we have no way to inform the host about this error.
-// Calling  USBD_CtlError() in this stage will not stall the endpoint. This is EXTREMLY stupid.
-// So the ONLY way to transmit errors of SETUP requests to the host is with the new ElmüSoft protocol and command ELM_ReqGetLastError.
-// The host must call ELM_ReqGetLastError after each SETUP request to check for errors!
-// See subfolder SampleApplication, this is very easy.
-void control_setup_OUT_data()
+// Returns false if the command has failed (ELM_LastError != FBK_Success) --> USBD_LL_DataOutStage() stalls endpoint 0 in the status stage.
+// The host can additionally call ELM_ReqGetLastError after each SETUP request to get the error code.
+bool control_setup_OUT_data()
 {
     uint8_t channel = last_setup.wValue; // wValue has already been checked to be valid.
 
@@ -410,7 +405,7 @@ void control_setup_OUT_data()
             uint32_t* format = (uint32_t*)ep0_buf;
             if (*format != 0xbeef)
                 ELM_LastError = FBK_UnsupportedFeature;
-            return;
+            break;
         }
         case GS_ReqSetBitTiming:   // set CAN classic and CAN FD nominal baudrate + samplepoint
         case GS_ReqSetBitTimingFD: // set CAN FD data baudrate + samplepoint
@@ -418,7 +413,7 @@ void control_setup_OUT_data()
             bool set_data = (last_setup.bRequest == GS_ReqSetBitTimingFD);
             kBitTiming* timing = (kBitTiming*)ep0_buf;
             ELM_LastError = can_set_bit_timing(channel, set_data, timing->brp, timing->prop + timing->seg1, timing->seg2, timing->sjw);
-            return;
+            break;
         }
         case GS_ReqSetDeviceMode:
         {
@@ -428,21 +423,21 @@ void control_setup_OUT_data()
             if (dev_Mode->mode != GS_ModeStart && dev_Mode->mode != GS_ModeReset)
             {
                 ELM_LastError = FBK_InvalidParameter;
-                return;
+                break;
             }
             if (dev_Mode->mode == GS_ModeStart)
             {
                 if (can_is_open(channel))
                 {
                     ELM_LastError = FBK_AdapterMustBeClosed;
-                    return;
+                    break;
                 }
                 // The flag GS_DevFlagCAN_FD is superfluous for this command.
                 // CAN FD is enabled automatically as soon as a data bitrate has been set with GS_ReqSetBitTimingFD.
                 if ((dev_Mode->flags & GS_DevFlagCAN_FD) > 0 && !can_using_FD(channel))
                 {
                     ELM_LastError = FBK_BaudrateNotSet; // CAN FD data bitrate not set --> CAN FD not possible
-                    return;
+                    break;
                 }
             }
 
@@ -492,26 +487,27 @@ void control_setup_OUT_data()
                         open_mode = FDCAN_MODE_EXTERNAL_LOOPBACK; // Send packets to CAN bus and Loopback Tx -> Rx
                 }
                 ELM_LastError = can_open(channel, open_mode);
-                return;
+                break;
             }
             if (dev_Mode->mode == GS_ModeReset)
             {
                 can_close(channel); // no error if already closed
-                return;
+                break;
             }
+            break;
         }
         case GS_ReqIdentify:
         {
             uint32_t* mode = (uint32_t*)ep0_buf; // 1 = blink, 0 = stop
             led_blink_identify(channel, *mode); // blink Rx + Tx LEDs alternatingly
-            return;
+            break;
         }
         case GS_ReqSetTermination:
         {
             uint32_t* termination = (uint32_t*)ep0_buf; // eTermination
             if (!can_set_termination(channel, *termination == GS_TerminationON))
                 ELM_LastError = FBK_UnsupportedFeature;
-            return;
+            break;
         }
         case ELM_ReqSetFilter:
         {
@@ -520,39 +516,40 @@ void control_setup_OUT_data()
             {
                 case FIL_HostClear:
                     ELM_LastError = can_clear_host_filters(channel);
-                    return;
+                    break;
                 case FIL_HostPass_11:
                     ELM_LastError = can_add_host_filter(channel, false, filter->Filter, filter->Mask);
-                    return;
+                    break;
                 case FIL_HostPass_29:
                     ELM_LastError = can_add_host_filter(channel, true,  filter->Filter, filter->Mask);
-                    return;
+                    break;
                 // ---------------------
                 case FIL_BridgeClear:
                     ELM_LastError = can_set_bridge_filter(channel, filter->DestChannel, filter->Index, false, false, false, filter->Filter, filter->Mask);
-                    return;
+                    break;
                 case FIL_BridgePass_11:
                     ELM_LastError = can_set_bridge_filter(channel, filter->DestChannel, filter->Index, true,  false, false, filter->Filter, filter->Mask);
-                    return;
+                    break;
                 case FIL_BridgePass_29:
                     ELM_LastError = can_set_bridge_filter(channel, filter->DestChannel, filter->Index, true,  true,  false, filter->Filter, filter->Mask);
-                    return;
+                    break;
                 case FIL_BridgeBlock_11:
                     ELM_LastError = can_set_bridge_filter(channel, filter->DestChannel, filter->Index, true,  false, true,  filter->Filter, filter->Mask);
-                    return;
+                    break;
                 case FIL_BridgeBlock_29:
                     ELM_LastError = can_set_bridge_filter(channel, filter->DestChannel, filter->Index, true,  true,  true,  filter->Filter, filter->Mask);
-                    return;
+                    break;
                 default:
                     ELM_LastError = FBK_InvalidParameter;
-                    return;
+                    break;
             }
+            break;
         }
         case ELM_ReqSetBusLoadReport:
         {
             uint8_t interval = ep0_buf[0];
             ELM_LastError = can_enable_busload(channel, interval); // interval in 100 ms steps
-            return;
+            break;
         }
         case ELM_ReqSetPinStatus:
         {
@@ -563,17 +560,18 @@ void control_setup_OUT_data()
             if (pin_status->PinID == PINID_BOOT0 && pin_status->Operation == PINOP_Disable)
             {
                 ELM_LastError = system_set_option_bytes(OPT_BOOT0_Disable);
-                return;
+                break;
             }
             ELM_LastError = FBK_InvalidParameter;
-            return;
+            break;
         }
         case ELM_ReqWriteFlash:
         {
             ELM_LastError = system_write_flash(last_setup.wValue, ep0_buf, last_setup.wLength);
-            return;
+            break;
         }
     }
+    return ELM_LastError == FBK_Success; // false --> stall endpoint 0
 }
 
 // ========================= Reports ===========================
